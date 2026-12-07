@@ -157,10 +157,11 @@ static DENSITY_IDX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRAFFIC_MAX: AtomicU32 = AtomicU32::new(0);
 static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
 
-const DENSITY_LEVELS: [(u32, &str); 4] = [
+const DENSITY_LEVELS: [(u32, &str); 5] = [
     (100, "100% (Default)"),
     (50, "50% (Half)"),
     (30, "30% (Low)"),
+    (10, "10% (Very Low)"),
     (0, "0% (None)"),
 ];
 
