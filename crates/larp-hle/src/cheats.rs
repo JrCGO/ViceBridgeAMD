@@ -86,11 +86,9 @@ const METADATA_POOL_BASE: usize = 0xab8_3ec0;
 const TEXT_GET_LOCALIZED: usize = 0x10f_bf80;
 /// `+0x079_20b0(on_spawn, on_fail, desc, extra) -> i32`: vehicle factory spawn queue.
 pub const VEHFACTORY_QUEUE_SPAWN: usize = 0x079_20b0;
-/// `FUN_140a2ecf0` (`CVehiclePopulation` Stage-1 ambient road traffic budget):
-/// - `base + 0x6ab_4ce5` (`u8`): ambient road traffic enabled flag (`1` = on, `0` = off)
-/// - `base + 0x7f5_6174` (`u32`): desired max ambient road traffic vehicles
-const AMBIENT_TRAFFIC_ENABLED: usize = 0x6ab_4ce5;
-const AMBIENT_TRAFFIC_MAX: usize = 0x7f5_6174;
+/// `CVehiclePopulation` global generation disable flag (`FUN_14310a850`, `FUN_143106d20`):
+/// - `base + 0xa21_0c78` (`u8`): `0` = normal vehicle population generation, `1` = disable all ambient/parked vehicle generation.
+const VEHICLE_POP_DISABLE: usize = 0xa21_0c78;
 const STREAMING_REQUEST_LOAD: usize = 0x3b2_5440;
 const STREAMING_IS_LOADED: usize = 0x3b2_54c0;
 const STREAMING_RELEASE_REQ: usize = 0x52d_56f0;
@@ -118,6 +116,26 @@ const INVENTORY_AUTO_SLOT: u32 = 0xa121_2100;
 
 // Live Tunable Manager (`DAT_14875b708` + `parStructure`)
 const TUNABLE_MGR: usize = 0x875_b708;
+
+// Character / Ped Model Swap (verified in Ghidra on retail game_scarlett_master.exe)
+const MODEL_INFO_ARRAY: usize = 0x76d_5c98;
+const MODEL_INFO_STRIDE: usize = 0x76d_5ca0;
+const MODEL_INFO_BITMAP: usize = 0x76d_5cc0;
+const MODEL_INFO_BUCKET_COUNT: usize = 0x76d_5cd4;
+const MODEL_INFO_BUCKET_CNT_BASE: usize = 0x76d_5cdc;
+const MODEL_INFO_BUCKET_HASH_BASE: usize = 0x76d_5ce0;
+const MODEL_INFO_BUCKET_IDX_BASE: usize = 0x76d_5cf0;
+const PLAYER_MGR_GET: usize = 0x550_6990;
+const CHANGE_PLAYER_PED: usize = 0x284_a940;
+const CREATE_PED_RAW: usize = 0x236_3a00;
+const PED_VAR_INIT: usize = 0x5b5_6080;
+const PED_VAR_EXTRA: usize = 0x5b5_6120;
+const PED_VAR_APPLY: usize = 0x075_e940;
+const PED_SCOPE_ENTER: usize = 0x5ba_fa20;
+const PED_SCOPE_EXIT: usize = 0x5da_07d0;
+const PED_SET_TYPE: usize = 0x0cd_d5b0;
+const PED_ADD_WORLD: usize = 0x5cb_faf0;
+const PED_GET_TASK_MGR: usize = 0x501_ee40;
 const TUNABLE_GET_PAR_STRUCT: usize = 0x106_8db0;
 
 const TICK_EVERY: Duration = Duration::from_millis(120);
@@ -165,34 +183,58 @@ const DENSITY_LEVELS: [(u32, &str); 5] = [
     (0, "0% (None)"),
 ];
 
+static LAST_TRAFFIC_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
 fn apply_traffic_density(base: usize) {
-    let pct = DENSITY_LEVELS[DENSITY_IDX.load(Relaxed) % DENSITY_LEVELS.len()].0;
-    let Some(cur_max) = peek(base + AMBIENT_TRAFFIC_MAX, 4).map(|v| v as u32) else {
-        return;
-    };
-    let mut orig = ORIG_TRAFFIC_MAX.load(Relaxed);
-    if orig == 0 && cur_max > 0 && cur_max < 10_000 {
-        ORIG_TRAFFIC_MAX.store(cur_max, Relaxed);
-        orig = cur_max;
+    let idx = DENSITY_IDX.load(Relaxed) % DENSITY_LEVELS.len();
+    let (pct, label) = DENSITY_LEVELS[idx];
+
+    // Ensure +0xa210c78 is NEVER left at 1 (causes parked vehicle flickering/LOD loss).
+    if peek(base + VEHICLE_POP_DISABLE, 1).map(|v| v as u8) == Some(1) {
+        unsafe { std::ptr::write_volatile((base + VEHICLE_POP_DISABLE) as *mut u8, 0u8) };
     }
-    if peek(base + AMBIENT_TRAFFIC_ENABLED, 1).is_some() {
-        let enabled: u8 = if pct == 0 { 0 } else { 1 };
-        unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_ENABLED) as *mut u8, enabled) };
-    }
-    if orig > 0 {
-        let target = match pct {
-            100.. => orig,
-            50 => orig / 2,
-            30 => ((orig * 30) / 100).min(12).max(1),
-            10 => 4,
-            _ => 0,
+
+    let now = millis_since_start();
+    let last = LAST_TRAFFIC_LOG_MS.load(Relaxed);
+    if now.saturating_sub(last) >= 5_000
+        && LAST_TRAFFIC_LOG_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+    {
+        let pool = peek(base + SPAWN_POOL, 8).unwrap_or(0) as usize;
+        let (pool_cap, active_vehicles) = if pool != 0 {
+            (
+                peek(pool + 0x0c, 4).unwrap_or(0) as u32,
+                peek(pool + 0x10, 4).unwrap_or(0) as u32,
+            )
+        } else {
+            (0, 0)
         };
-        if cur_max != target {
-            unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_MAX) as *mut u32, target) };
-        }
+        tracing::info!(
+            level = label,
+            pct,
+            active_vehicles,
+            pool_cap,
+            "cheats: traffic telemetry"
+        );
     }
 }
 static SAVED_POS: OnceLock<Mutex<Option<[f32; 3]>>> = OnceLock::new();
+
+#[derive(Clone, Debug)]
+struct PedEntry {
+    hash: u64,
+    label: String,
+}
+
+static PEDS: OnceLock<Mutex<Vec<PedEntry>>> = OnceLock::new();
+static PENDING_PED_STREAM: OnceLock<Mutex<Option<(u64, [u8; 64])>>> = OnceLock::new();
+
+fn ped_list() -> &'static Mutex<Vec<PedEntry>> {
+    PEDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn pending_ped_stream() -> &'static Mutex<Option<(u64, [u8; 64])>> {
+    PENDING_PED_STREAM.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Debug)]
 struct WeaponEntry {
@@ -203,6 +245,81 @@ struct WeaponEntry {
 
 static WEAPONS: OnceLock<Mutex<Vec<WeaponEntry>>> = OnceLock::new();
 static WEAPON_CATEGORIES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// Unlimited GTA5-style weapon arsenal: every weapon given via cheats is kept
+/// here and can be hot-swapped at any time with PageUp/PageDown or Alt+1..9.
+static ARSENAL: OnceLock<Mutex<(Vec<u32>, usize)>> = OnceLock::new();
+static ARSENAL_HELD: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn arsenal_add(hash: u32) {
+    let lock = ARSENAL.get_or_init(|| Mutex::new((Vec::new(), 0)));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(pos) = guard.0.iter().position(|&h| h == hash) {
+            guard.1 = pos;
+        } else {
+            guard.0.push(hash);
+            guard.1 = guard.0.len() - 1;
+        }
+    }
+}
+
+fn poll_arsenal_hotkeys(pad_held: u32, pad_pressed: u32) {
+    if !READY.load(Relaxed) {
+        return;
+    }
+    let key_down = |vk: i32| -> bool {
+        // SAFETY: Win32 key state query.
+        unsafe { (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16) & 0x8000 != 0 }
+    };
+    let mut mask = 0u16;
+    if key_down(0x21) { mask |= 1 << 0; } // VK_PRIOR (PageUp)
+    if key_down(0x22) { mask |= 1 << 1; } // VK_NEXT  (PageDown)
+    let alt = key_down(0x12); // VK_MENU (Alt)
+    if alt {
+        for d in 0..9 {
+            if key_down(0x31 + d) {
+                mask |= 1 << (2 + d);
+            }
+        }
+    }
+    let prev = ARSENAL_HELD.swap(mask, Relaxed);
+    let mut pressed = mask & !prev;
+    // Controller combo: hold LB/L1 (PREV_PAGE) + tap D-Pad Right / Left
+    if pad_held & PREV_PAGE != 0 {
+        if pad_pressed & RIGHT != 0 {
+            pressed |= 1 << 0;
+        } else if pad_pressed & LEFT != 0 {
+            pressed |= 1 << 1;
+        }
+    }
+    if pressed == 0 {
+        return;
+    }
+    let Some(lock) = ARSENAL.get() else { return };
+    let Ok(mut guard) = lock.lock() else { return };
+    let len = guard.0.len();
+    if len == 0 {
+        return;
+    }
+    let next_idx = if pressed & (1 << 0) != 0 {
+        (guard.1 + 1) % len
+    } else if pressed & (1 << 1) != 0 {
+        (guard.1 + len - 1) % len
+    } else {
+        let mut chosen = None;
+        for d in 0..9 {
+            if pressed & (1 << (2 + d)) != 0 && d < len {
+                chosen = Some(d);
+                break;
+            }
+        }
+        let Some(idx) = chosen else { return };
+        idx
+    };
+    guard.1 = next_idx;
+    let hash = guard.0[next_idx];
+    drop(guard);
+    enqueue(Cheat::GiveWeapon { hash, equip: true });
+}
 
 fn weapon_list() -> &'static Mutex<Vec<WeaponEntry>> {
     WEAPONS.get_or_init(|| Mutex::new(Vec::new()))
@@ -344,6 +461,8 @@ enum Cheat {
     SpawnVehicle { hash: u64, warp_in: bool },
     RefreshWeapons,
     GiveWeapon { hash: u32, equip: bool },
+    RefreshPeds,
+    SwapPed { hash: u64 },
     SavePosition,
     TeleportSaved,
     TeleportOffset { fwd: f32, up: f32, to_ground: bool },
@@ -1217,6 +1336,7 @@ fn give_weapon(base: usize, ped: usize, hash: u32, equip: bool) -> Result<String
     if tx_id == refused_id {
         return Err("Game refused weapon (inventory full or restricted).".to_owned());
     }
+    arsenal_add(hash);
     Ok(if ammo_count > 0 {
         format!("Gave weapon ({ammo_count} ammo).")
     } else {
@@ -1667,6 +1787,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::RevealMap(_)
             | Cheat::RefreshVehicles
             | Cheat::RefreshWeapons
+            | Cheat::RefreshPeds
             | Cheat::DumpPopulationTunables
             | Cheat::GodMode(false)
             | Cheat::NeverWanted(false)
@@ -1839,11 +1960,238 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::SpawnVehicle { hash, warp_in } => spawn_vehicle_by_hash(base, ped, hash, warp_in),
         Cheat::RefreshWeapons => refresh_weapon_catalog(base),
         Cheat::GiveWeapon { hash, equip } => give_weapon(base, ped, hash, equip),
+        Cheat::RefreshPeds => refresh_ped_catalog(base),
+        Cheat::SwapPed { hash } => swap_player_model_by_hash(base, ped, hash),
         Cheat::SavePosition => save_current_position(base),
         Cheat::TeleportSaved => teleport_to_saved(base, ped),
         Cheat::TeleportOffset { fwd, up, to_ground } => teleport_offset(base, ped, fwd, up, to_ground),
         Cheat::DumpPopulationTunables => dump_population_tunables(base),
     }
+}
+
+fn refresh_ped_catalog(base: usize) -> Result<String, String> {
+    let bucket_count = peek(base + MODEL_INFO_BUCKET_COUNT, 4).unwrap_or(0) as usize;
+    let array_ptr = peek(base + MODEL_INFO_ARRAY, 8).unwrap_or(0) as usize;
+    let stride = peek(base + MODEL_INFO_STRIDE, 4).unwrap_or(0) as usize;
+    let bitmap_ptr = peek(base + MODEL_INFO_BITMAP, 8).unwrap_or(0) as usize;
+
+    if bucket_count == 0 || array_ptr == 0 || stride == 0 || bitmap_ptr == 0 {
+        return Err("ModelInfo store not initialized yet.".to_owned());
+    }
+
+    let mut entries: Vec<PedEntry> = Vec::new();
+    let mut seen = HashSet::new();
+    let max_buckets = bucket_count.min(4096);
+
+    for b in 0..max_buckets {
+        let off = b * 0x58;
+        let cnt = peek(base + MODEL_INFO_BUCKET_CNT_BASE + off, 4).unwrap_or(0) as usize;
+        if cnt == 0 || cnt > 65536 {
+            continue;
+        }
+        let hashes_ptr = peek(base + MODEL_INFO_BUCKET_HASH_BASE + off, 8).unwrap_or(0) as usize;
+        let idxs_ptr = peek(base + MODEL_INFO_BUCKET_IDX_BASE + off, 8).unwrap_or(0) as usize;
+        if hashes_ptr == 0 || idxs_ptr == 0 {
+            continue;
+        }
+        let Some(raw_hashes) = read_bytes(hashes_ptr, cnt * 8) else { continue };
+        let Some(raw_idxs) = read_bytes(idxs_ptr, cnt * 4) else { continue };
+
+        for i in 0..cnt {
+            let model_hash = u64::from_le_bytes(
+                raw_hashes[i * 8..(i + 1) * 8].try_into().unwrap_or_default(),
+            );
+            if model_hash == 0 || !seen.insert(model_hash) {
+                continue;
+            }
+            let raw_idx = u32::from_le_bytes(
+                raw_idxs[i * 4..(i + 1) * 4].try_into().unwrap_or_default(),
+            );
+            let idx = (raw_idx & NO_MODEL) as usize;
+            if idx == NO_MODEL as usize {
+                continue;
+            }
+            let bmp = peek(bitmap_ptr + (idx >> 3), 1).unwrap_or(0) as u8;
+            if ((bmp >> (idx & 7)) & 1) == 0 {
+                continue;
+            }
+            let info = peek(array_ptr + idx * stride, 8).unwrap_or(0) as usize;
+            if info == 0 {
+                continue;
+            }
+            // CBaseModelInfo + 0x99 (& 7): 5 = Vehicle, 6 = Ped (verified in Ghidra)
+            let mi_type = peek(info + 0x99, 1).map_or(0, |v| (v as u8) & 7);
+            if mi_type != 6 {
+                continue;
+            }
+
+            let loc = localized_string(base, model_hash as u32).filter(|s| !s.is_empty());
+            let label = match loc {
+                Some(name) => format!("{name} ({:08X})", model_hash as u32),
+                None => format!("Ped_{:08X}", model_hash as u32),
+            };
+            entries.push(PedEntry { hash: model_hash, label });
+        }
+    }
+
+    entries.sort_by(|a, b| a.label.cmp(&b.label));
+    let count = entries.len();
+    if let Ok(mut g) = ped_list().lock() {
+        *g = entries;
+    }
+    Ok(format!("Loaded {count} ped models from CModelInfo."))
+}
+
+fn swap_player_model_by_hash(base: usize, ped: usize, model_hash: u64) -> Result<String, String> {
+    if ped == 0 {
+        return Err("Player ped not active.".to_owned());
+    }
+
+    type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
+    let mut model_idx = NO_MODEL;
+    let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(model_hash, &mut model_idx, 0) };
+    if (model_idx & NO_MODEL) == NO_MODEL || info == 0 {
+        return Err(format!("Ped model {model_hash:#x} not found."));
+    }
+    let mi_type = peek(info + 0x99, 1).map_or(0, |b| (b as u8) & 7);
+    if mi_type != 6 {
+        return Err(format!("Model {model_hash:#x} is not a ped (type {mi_type})."));
+    }
+
+    type ReqLoad = unsafe extern "system" fn(*mut [u8; 64], u32);
+    type IsLoaded = unsafe extern "system" fn(*const [u8; 64]) -> u8;
+    type ReleaseReq = unsafe extern "system" fn(*mut [u8; 64]);
+
+    let mut req = {
+        let mut slot = pending_ped_stream().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_hash, mut prev_req)) = slot.take() {
+            if prev_hash == model_hash {
+                prev_req
+            } else {
+                unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(&mut prev_req) };
+                let mut fresh = [0u8; 64];
+                unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(&mut fresh, model_idx) };
+                fresh
+            }
+        } else {
+            let mut fresh = [0u8; 64];
+            unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(&mut fresh, model_idx) };
+            fresh
+        }
+    };
+
+    let loaded = unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(&req) };
+    if loaded == 0 {
+        // Keep streaming request alive so the engine actually loads the model!
+        if let Ok(mut slot) = pending_ped_stream().lock() {
+            *slot = Some((model_hash, req));
+        }
+        return Ok("Streaming ped model... press Enter again in 1s.".to_owned());
+    }
+
+    // Current player world position
+    type GetWorldPos = unsafe extern "system" fn(*mut [f32; 4]);
+    let mut pos = [0.0f32; 4];
+    unsafe { game::<GetWorldPos>(base, PLAYER_WORLD_POS)(&mut pos) };
+
+    // Ped variation + scope setup (from FUN_1426738d0 CreatePlayer)
+    type VarInit = unsafe extern "system" fn(*mut [u32; 4], u32, u32);
+    type VarExtra = unsafe extern "system" fn(u32, u32) -> *const u32;
+    type VarApply = unsafe extern "system" fn(*mut [u32; 4], u32, u32);
+    type ScopeEnter = unsafe extern "system" fn(*mut [u8; 64], u32, *const [u32; 4], u32);
+    type ScopeExit = unsafe extern "system" fn(*mut [u8; 64]);
+    type CreatePed = unsafe extern "system" fn(*const u8, u32, *const [f32; 16], *const [u32; 4]) -> usize;
+    type AddWorld = unsafe extern "system" fn(usize, *const [f32; 4]);
+    type PlayerMgrGet = unsafe extern "system" fn() -> usize;
+    type ChangePlayerPed = unsafe extern "system" fn(usize, usize, u32, u32, u8) -> u8;
+
+    let mut var_info = [0u32; 4];
+    let mut scope = [0u8; 64];
+    let matrix: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        pos[0], pos[1], pos[2], 1.0,
+    ];
+    let ped_type_arg: u8 = 2; // Player-compatible ped archetype (from CreatePlayer 0x1426738d0)
+
+    let new_ped = unsafe {
+        game::<VarInit>(base, PED_VAR_INIT)(&mut var_info, model_idx, 0);
+        let extra_ptr = game::<VarExtra>(base, PED_VAR_EXTRA)(model_idx, 0);
+        if !extra_ptr.is_null() {
+            let mut tmp = [0u32; 4];
+            game::<VarApply>(base, PED_VAR_APPLY)(&mut tmp, model_idx, *extra_ptr);
+            var_info[0] = tmp[0];
+            var_info[1] = tmp[1];
+            var_info[2] = tmp[2];
+        }
+        game::<ScopeEnter>(base, PED_SCOPE_ENTER)(&mut scope, model_idx, &var_info, 1);
+        let created = game::<CreatePed>(base, CREATE_PED_RAW)(
+            &ped_type_arg,
+            model_idx,
+            &matrix,
+            &var_info,
+        );
+        if created != 0 {
+            game::<AddWorld>(base, PED_ADD_WORLD)(created, &pos);
+            let ent_id = peek(created + ENTITY_ID, 4).unwrap_or(0) as u32;
+            // Initialize ped intelligence/task ECS slot (exact sequence from FUN_1426738d0 CreatePlayer)
+            type GetSlot46 = unsafe extern "system" fn(u32) -> usize;
+            type GetTaskMgr = unsafe extern "system" fn(usize) -> usize;
+            let slot46 = game::<GetSlot46>(base, ECS_SLOT46)(ent_id);
+            if slot46 != 0 {
+                let task_mgr = game::<GetTaskMgr>(base, PED_GET_TASK_MGR)(slot46);
+                if task_mgr != 0 {
+                    let vtbl = peek(task_mgr, 8).unwrap_or(0) as usize;
+                    if vtbl != 0 {
+                        let fn458 = peek(vtbl + 0x458, 8).unwrap_or(0) as usize;
+                        if fn458 != 0 {
+                            let f: unsafe extern "system" fn(usize, u32) -> usize =
+                                std::mem::transmute(fn458);
+                            let task = f(task_mgr, 0);
+                            let tree = peek(slot46 + 0x650, 8).unwrap_or(0) as usize;
+                            if tree != 0 {
+                                let tv = peek(tree, 8).unwrap_or(0) as usize;
+                                let fn40 = peek(tv + 0x40, 8).unwrap_or(0) as usize;
+                                if fn40 != 0 {
+                                    let f40: unsafe extern "system" fn(usize, usize, u32) =
+                                        std::mem::transmute(fn40);
+                                    f40(tree, task, 5);
+                                }
+                            }
+                        }
+                    }
+                }
+                let sub640 = slot46 + 0x640;
+                let sv = peek(sub640, 8).unwrap_or(0) as usize;
+                let fn28 = peek(sv + 0x28, 8).unwrap_or(0) as usize;
+                if fn28 != 0 {
+                    let f28: unsafe extern "system" fn(usize) = std::mem::transmute(fn28);
+                    f28(sub640);
+                }
+            }
+            let mgr = game::<PlayerMgrGet>(base, PLAYER_MGR_GET)();
+            tracing::info!(
+                model_hash = format_args!("{model_hash:#x}"),
+                new_ped = format_args!("{created:#x}"),
+                ent_id = format_args!("{ent_id:#x}"),
+                slot46 = format_args!("{slot46:#x}"),
+                mgr = format_args!("{mgr:#x}"),
+                "cheats: calling ChangePlayerPed"
+            );
+            // bKeepScriptedTasks=0, bClearDamage=0, bDeleteOldPed=0 (keep old ped as NPC — safer)
+            let ok = game::<ChangePlayerPed>(base, CHANGE_PLAYER_PED)(mgr, created, 0, 0, 0);
+            tracing::info!(ok, "cheats: ChangePlayerPed returned");
+        }
+        game::<ScopeExit>(base, PED_SCOPE_EXIT)(&mut scope);
+        game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(&mut req);
+        created
+    };
+
+    if new_ped == 0 {
+        return Err(format!("Failed to create ped for {model_hash:#x}."));
+    }
+    Ok(format!("Swapped player model to {:08X}!", model_hash as u32))
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,11 +2245,11 @@ const ITEMS: &[MenuItem] = &[
 
 struct MenuState {
     open: bool,
-    page: usize, // 0 = Cheats, 1 = Vehicles, 2 = Weapons, 3 = Teleport
+    page: usize, // 0 = Cheats, 1 = Vehicles, 2 = Weapons, 3 = Teleport, 4 = Peds
     veh_cat: usize,
     weap_cat: usize,
-    cursor: [usize; 4],
-    top: [usize; 4],
+    cursor: [usize; 5],
+    top: [usize; 5],
     held: u32,
     repeat: Option<(u32, Instant)>,
     swallow: bool,
@@ -1916,8 +2264,8 @@ impl Default for MenuState {
             page: 0,
             veh_cat: 0,
             weap_cat: 0,
-            cursor: [0; 4],
-            top: [0; 4],
+            cursor: [0; 5],
+            top: [0; 5],
             held: 0,
             repeat: None,
             swallow: false,
@@ -1970,7 +2318,8 @@ fn page_len(page: usize, veh_cat: usize, weap_cat: usize) -> usize {
         0 => ITEMS.len(),
         1 => 3 + filtered_vehicles(veh_cat).1.len(),
         2 => 3 + filtered_weapons(weap_cat).1.len(),
-        _ => TELEPORT_ITEMS.len(),
+        3 => TELEPORT_ITEMS.len(),
+        _ => 1 + ped_list().lock().map(|v| v.len()).unwrap_or(0),
     }
 }
 
@@ -1997,6 +2346,7 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
                 g.catalogs_loaded = true;
                 enqueue(Cheat::RefreshVehicles);
                 enqueue(Cheat::RefreshWeapons);
+                enqueue(Cheat::RefreshPeds);
             }
             show(&g);
         }
@@ -2004,6 +2354,7 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
     }
 
     if !g.open {
+        poll_arsenal_hotkeys(held, pressed);
         if g.swallow && anything {
             return true;
         }
@@ -2022,10 +2373,10 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
     let mut dirty = false;
 
     if pressed & NEXT_PAGE != 0 {
-        g.page = (g.page + 1) % 4;
+        g.page = (g.page + 1) % 5;
         dirty = true;
     } else if pressed & PREV_PAGE != 0 {
-        g.page = (g.page + 3) % 4;
+        g.page = (g.page + 4) % 5;
         dirty = true;
     }
 
@@ -2081,10 +2432,10 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
         };
         g.top[2] = 0;
         dirty = true;
-    } else if (p == 1 || p == 2) && g.cursor[p] > 0 && (fire & LEFT != 0) {
+    } else if (p == 1 || p == 2 || p == 4) && g.cursor[p] > 0 && (fire & LEFT != 0) {
         g.cursor[p] = g.cursor[p].saturating_sub(10);
         dirty = true;
-    } else if (p == 1 || p == 2) && g.cursor[p] > 0 && (fire & RIGHT != 0) {
+    } else if (p == 1 || p == 2 || p == 4) && g.cursor[p] > 0 && (fire & RIGHT != 0) {
         g.cursor[p] = (g.cursor[p] + 10).min(len - 1);
         dirty = true;
     }
@@ -2130,7 +2481,8 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
                         };
                         DENSITY_IDX.store(next, Relaxed);
                         sync_ticking();
-                        let (_, label) = DENSITY_LEVELS[next];
+                        let (pct, label) = DENSITY_LEVELS[next];
+                        tracing::info!(idx = next, pct, level = label, "cheats: traffic density selected");
                         g.status = format!("Traffic Density set to {label}.");
                     }
                 }
@@ -2204,6 +2556,20 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
                 dirty = true;
             }
         }
+        4 if pressed & CONFIRM != 0 => {
+            if g.cursor[4] == 0 {
+                g.status = "Scanning ped models...".to_owned();
+                enqueue(Cheat::RefreshPeds);
+                dirty = true;
+            } else {
+                let entry = ped_list().lock().ok().and_then(|v| v.get(g.cursor[4] - 1).cloned());
+                if let Some(ped_entry) = entry {
+                    g.status = format!("Swapping to {}...", ped_entry.label);
+                    enqueue(Cheat::SwapPed { hash: ped_entry.hash });
+                    dirty = true;
+                }
+            }
+        }
         _ => {}
     }
 
@@ -2218,10 +2584,11 @@ fn show(g: &MenuState) {
     let p = g.page;
 
     let tabs = [
-        (0, 14, if p == 0 { "[1:Cheats]" } else { " 1:Cheats " }),
-        (1, 26, if p == 1 { "[2:Vehicles]" } else { " 2:Vehicles " }),
-        (2, 40, if p == 2 { "[3:Weapons]" } else { " 3:Weapons " }),
-        (3, 53, if p == 3 { "[4:Teleport]" } else { " 4:Teleport " }),
+        (0, 12, if p == 0 { "[1:Cheats]" } else { " 1:Cheats " }),
+        (1, 23, if p == 1 { "[2:Veh]" } else { " 2:Veh " }),
+        (2, 32, if p == 2 { "[3:Weap]" } else { " 3:Weap " }),
+        (3, 42, if p == 3 { "[4:TP]" } else { " 4:TP " }),
+        (4, 50, if p == 4 { "[5:Peds]" } else { " 5:Peds " }),
     ];
 
     let mut title_spans = vec![Span { column: 2, text: "MOD [F2]".to_owned(), tone: Tone::Heading }];
@@ -2363,7 +2730,7 @@ fn show(g: &MenuState) {
                 });
             }
         }
-        _ => {
+        3 => {
             let saved = saved_pos().lock().ok().and_then(|s| *s);
             for (idx, &(label, _)) in TELEPORT_ITEMS.iter().enumerate() {
                 let selected = idx == g.cursor[3];
@@ -2388,6 +2755,40 @@ fn show(g: &MenuState) {
                             text: value,
                             tone: if selected { Tone::Now } else { Tone::Dim },
                         },
+                    ],
+                });
+            }
+        }
+        _ => {
+            let list = ped_list().lock().map(|v| v.clone()).unwrap_or_default();
+            let total = 1 + list.len();
+            let end = (g.top[4] + VISIBLE).min(total);
+            for idx in g.top[4]..end {
+                let selected = idx == g.cursor[4];
+                let (label, value, val_tone) = if idx == 0 {
+                    (
+                        format!("Refresh Ped Models ({} loaded)", list.len()),
+                        "[SCAN]".to_owned(),
+                        if selected { Tone::Value } else { Tone::Dim },
+                    )
+                } else {
+                    let ped_entry = &list[idx - 1];
+                    let name = if ped_entry.label.len() > 38 {
+                        format!("{}...", &ped_entry.label[..35])
+                    } else {
+                        ped_entry.label.clone()
+                    };
+                    (
+                        format!("{:03}. {name}", idx),
+                        "[SWAP]".to_owned(),
+                        if selected { Tone::Now } else { Tone::Dim },
+                    )
+                };
+                rows.push(Row {
+                    band: if selected { Band::Selected } else { Band::Plain },
+                    spans: vec![
+                        Span { column: LABEL_AT, text: label, tone: if selected { Tone::Heading } else { Tone::Text } },
+                        Span { column: VALUE_AT, text: value, tone: val_tone },
                     ],
                 });
             }

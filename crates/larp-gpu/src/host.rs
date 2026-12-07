@@ -10837,13 +10837,25 @@ impl HostList {
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
-            self.marker(what(), None);
+            let text = what();
+            let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+            if notes.last().is_some_and(|(last, range)| range.is_none() && *last == text) {
+                return;
+            }
+            const UNICODE: u32 = 0;
+            const MARK: [u16; 2] = [b'x' as u16, 0];
+            // SAFETY: an open list; DRED only indexes marker count against `self.notes`.
+            unsafe {
+                self.list.SetMarker(UNICODE, Some(MARK.as_ptr().cast()), 4);
+            }
+            notes.push((text, None));
         }
     }
 
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
+    #[cfg(feature = "diagnostics")]
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
         const UNICODE: u32 = 0;
@@ -13272,21 +13284,21 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
-            .iter()
-            .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
-                    }
-                    return None;
-                };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
-            })
-            .collect();
+        let mut over_planes: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> =
+            Vec::with_capacity(over.len());
+        for plane in over {
+            // SAFETY: a live resource.
+            let of = unsafe { plane.texture.GetDesc() };
+            let Some(viewed) = swap_format(of.Format) else {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
+                }
+                continue;
+            };
+            over_planes.push((&**plane, viewed, of.Width as u32, of.Height));
+        }
+        let over = over_planes;
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size and no
@@ -13392,12 +13404,13 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
-            // one (same size as the back buffer only when copied whole; else generation pauses for the frame).
+            // XeSS frame generation: when copied whole, tag `texture` directly
+            // (matches backbuffer size). When `!whole` (e.g. 1080p/1440p with
+            // higher-res UI plane), tag `&back` right after drawing the 3D plane
+            // and before compositing the HUD planes so hudless and backbuffer
+            // resolutions match.
             if whole {
                 crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
-            } else {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATES(0x40 | 0x80), [own.0, own.1]);
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -13415,6 +13428,7 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);

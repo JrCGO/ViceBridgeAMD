@@ -548,7 +548,7 @@ impl Asker {
 }
 
 /// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+const MEMO_SLOTS: usize = 256;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -564,6 +564,10 @@ const MEMO_SLOTS: usize = 64;
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Small MRU cache of recent host copies checked by range, so sequential
+    /// offsets within the same buffer (e.g. root SRVs / indirect args) hit
+    /// without hitting the global `shadow::find` lock.
+    recent: [Option<std::sync::Arc<crate::shadow::Shadow>>; 4],
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -577,6 +581,7 @@ impl Memo {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+        self.recent = [None, None, None, None];
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -617,11 +622,26 @@ impl Memo {
             self.seq = seq;
             self.frame = frame;
         }
+        // Fast path: check the 4 most-recently-used Shadow ranges before hashing
+        // or taking the global `shadow::find` lock.
+        for idx in 0..self.recent.len() {
+            if let Some(shadow) = &self.recent[idx]
+                && shadow.offset_in(address).is_some()
+                && shadow.left(address) >= len
+            {
+                let hit = shadow.clone();
+                if idx > 0 {
+                    self.recent[..=idx].rotate_right(1);
+                }
+                hit.used_again();
+                return Some(hit);
+            }
+        }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = ((h >> 56) as usize) & (MEMO_SLOTS - 1);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -658,6 +678,8 @@ impl Memo {
                 self.filled += 1;
             }
             self.slots[i] = Some((address, len, shadow.clone()));
+            self.recent.rotate_right(1);
+            self.recent[0] = Some(shadow.clone());
         }
         found
     }
@@ -1859,7 +1881,7 @@ fn view_bias(
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.iter().rev().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
@@ -2194,7 +2216,7 @@ impl State {
 
     /// Whether `address` lies in a block the list handed out.
     fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+        self.upload_blocks.iter().rev().any(|b| b.start <= address && address - b.start < b.len)
     }
 
     /// For a root view at `address` inside a block the list handed out:
@@ -2203,7 +2225,7 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let block = self.upload_blocks.iter_mut().rev().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
@@ -4177,6 +4199,7 @@ impl State {
                 let block = self
                     .upload_blocks
                     .iter()
+                    .rev()
                     .find(|b| b.start <= address && address - b.start < b.len);
                 let host: Host = match block {
                     // A view inside a block the list handed out: the

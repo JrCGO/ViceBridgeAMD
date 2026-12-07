@@ -1177,7 +1177,7 @@ fn wake_decoder() {
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
-                    let mut busy = Vec::new();
+                    let mut busy = Vec::with_capacity(64);
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());

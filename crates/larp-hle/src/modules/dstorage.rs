@@ -953,10 +953,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                thread_local! {
+                    static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                BOUNCE.with_borrow_mut(|data| {
+                    if data.len() < size {
+                        data.resize(size, 0);
+                    }
+                    let slice = &mut data[..size];
+                    read_into(request, slice)?;
+                    out.copy_from_slice(slice);
+                    if data.capacity() > 4 * 1024 * 1024 {
+                        data.clear();
+                        data.shrink_to(4 * 1024 * 1024);
+                    }
+                    Ok(size)
+                })
             })
         })
         .map(|()| Served::Plain)

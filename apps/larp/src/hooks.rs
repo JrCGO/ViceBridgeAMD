@@ -162,6 +162,16 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
         }
     }
+    // Patch fatal `int 3` at `sysMemAllocator::Free` (+0x3bf4) so unknown/untracked
+    // pointers return cleanly instead of crashing with 0x80000003.
+    const FREE_ASSERT_RVA: usize = 0x3BF4;
+    const FREE_ASSERT_OLD: [u8; 9] = [0xCC, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3];
+    const FREE_ASSERT_NEW: [u8; 9] = [0x90, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3];
+    // SAFETY: verified retail build hash and exact `int 3` + epilogue bytes.
+    match unsafe { larp_loader::patch(base + FREE_ASSERT_RVA, &FREE_ASSERT_OLD, &FREE_ASSERT_NEW) } {
+        Ok(()) => tracing::info!("hook: sysMemAllocator::Free unknown-pointer int3 at title+0x3bf4 patched to NOP"),
+        Err(e) => tracing::warn!("hook: sysMemAllocator::Free at title+0x3bf4 not patched: {e}"),
+    }
 }
 
 #[cfg(test)]
