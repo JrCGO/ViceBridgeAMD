@@ -172,6 +172,70 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         Ok(()) => tracing::info!("hook: sysMemAllocator::Free unknown-pointer int3 at title+0x3bf4 patched to NOP"),
         Err(e) => tracing::warn!("hook: sysMemAllocator::Free at title+0x3bf4 not patched: {e}"),
     }
+
+    // Guard `title+0x4f80b70` (70-byte boolean query that dereferences `[obj+0x118][i]+0x50`)
+    // against stale/unaligned/non-canonical pointers (0xc0000005 at +0x4f80ba1).
+    const QUERY_4F80B70_RVA: usize = 0x4F80B70;
+    const LOOKUP_4E4F2E0_RVA: usize = 0x4E4F2E0;
+    const QUERY_4F80B70_OLD: [u8; 12] = [
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+        0xE8, 0x67, 0xE7, 0xEC, 0xFF, // call title+0x4e4f2e0
+        0x48, 0x85, 0xC0, // test rax, rax
+    ];
+    FN_4E4F2E0.store(base + LOOKUP_4E4F2E0_RVA, Ordering::Relaxed);
+    let target = (safe_4f80b70 as *const () as usize).to_le_bytes();
+    let mut query_new = [0u8; 12];
+    query_new[0] = 0x48; // mov rax, imm64
+    query_new[1] = 0xB8;
+    query_new[2..10].copy_from_slice(&target);
+    query_new[10] = 0xFF; // jmp rax
+    query_new[11] = 0xE0;
+    // SAFETY: verified retail build hash and exact 12-byte prologue at +0x4f80b70.
+    match unsafe { larp_loader::patch(base + QUERY_4F80B70_RVA, &QUERY_4F80B70_OLD, &query_new) } {
+        Ok(()) => tracing::info!("hook: guarded title+0x4f80b70 against invalid/unaligned pointers (+0x4f80ba1)"),
+        Err(e) => tracing::warn!("hook: title+0x4f80b70 guard not placed: {e}"),
+    }
+}
+
+static FN_4E4F2E0: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn is_valid_aligned_user_ptr(p: usize) -> bool {
+    p >= 0x10000 && p < 0x0000_8000_0000_0000 && (p & 7) == 0
+}
+
+/// Safe replacement for `title+0x4f80b70` that validates `obj`, `[obj+0x118]`,
+/// and each element pointer before reading `*(elem + 0x50)`.
+unsafe extern "C" fn safe_4f80b70(handle: u32) -> u8 {
+    let lookup_addr = FN_4E4F2E0.load(Ordering::Relaxed);
+    if lookup_addr == 0 {
+        return 0;
+    }
+    let lookup: unsafe extern "C" fn(u32) -> *const u8 = unsafe { std::mem::transmute(lookup_addr) };
+    let obj = unsafe { lookup(handle) };
+    let obj_addr = obj as usize;
+    if !is_valid_aligned_user_ptr(obj_addr) {
+        return 0;
+    }
+    let count = unsafe { *(obj.add(0x114) as *const u32) };
+    if count == 0 || count > 4096 {
+        return 0;
+    }
+    let arr = unsafe { *(obj.add(0x118) as *const usize) };
+    if !is_valid_aligned_user_ptr(arr) {
+        return 0;
+    }
+    let arr_ptr = arr as *const usize;
+    for i in 0..count as usize {
+        let elem = unsafe { *arr_ptr.add(i) };
+        if !is_valid_aligned_user_ptr(elem) {
+            return 0;
+        }
+        if unsafe { *(elem as *const u8).add(0x50) } != 0 {
+            return 1;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

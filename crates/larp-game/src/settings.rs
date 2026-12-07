@@ -59,6 +59,14 @@ pub enum Target {
     FirstPerson,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
+    /// Mouse camera sensitivity in radians per raw count (`larp_hle` `gameinput::mnk`).
+    MouseSensitivity,
+    /// Invert vertical mouse look (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
+    MouseInvertY,
+    /// Weapon wheel mouse sensitivity (`larp_hle` `gameinput::mnk`).
+    WheelSensitivity,
+    /// On-screen button prompts: 0 = xbox, 1 = playstation, 2 = pc (keys).
+    ButtonPrompts,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -88,6 +96,10 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::MouseSensitivity => Some("1.0x"),
+            Target::MouseInvertY => Some("off"),
+            Target::WheelSensitivity => Some("1.0x"),
+            Target::ButtonPrompts => Some("auto"),
         }
     }
 
@@ -108,6 +120,10 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::ButtonPrompts
             | Target::Language => false,
         }
     }
@@ -422,6 +438,67 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_MNK"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Picture,
+        label: "Mouse sensitivity",
+        about: "Camera turn speed for native 1:1 mouse look (default 1.0x = 0.0015 rad/count). You can also fine-tune live with [ and ].",
+        target: Target::MouseSensitivity,
+        choices: &[
+            Choice { text: "0.25x", value: 0.000375 },
+            Choice { text: "0.5x", value: 0.00075 },
+            Choice { text: "0.75x", value: 0.001125 },
+            Choice { text: "1.0x", value: 0.0015 },
+            Choice { text: "1.25x", value: 0.001875 },
+            Choice { text: "1.5x", value: 0.00225 },
+            Choice { text: "2.0x", value: 0.0030 },
+            Choice { text: "2.5x", value: 0.00375 },
+            Choice { text: "3.0x", value: 0.0045 },
+            Choice { text: "4.0x", value: 0.0060 },
+        ],
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS"),
+    },
+    Setting {
+        key: "mouse_invert_y",
+        page: Page::Picture,
+        label: "Mouse invert Y",
+        about: "Inverts vertical mouse look when native mouse and keyboard is active.",
+        target: Target::MouseInvertY,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_MOUSE_INVERT_Y"),
+    },
+    Setting {
+        key: "wheel_sensitivity",
+        page: Page::Picture,
+        label: "Weapon wheel mouse sensitivity",
+        about: "Mouse speed when selecting items on the weapon wheel (default 1.0x = 0.008).",
+        target: Target::WheelSensitivity,
+        choices: &[
+            Choice { text: "0.5x", value: 0.004 },
+            Choice { text: "0.75x", value: 0.006 },
+            Choice { text: "1.0x", value: 0.008 },
+            Choice { text: "1.5x", value: 0.012 },
+            Choice { text: "2.0x", value: 0.016 },
+        ],
+        when: When::Now,
+        env: Some("LARP_WHEEL_SENS"),
+    },
+    Setting {
+        key: "button_prompts",
+        page: Page::Picture,
+        label: "Button prompts",
+        about: "On-screen button icons: default (auto), Xbox, PlayStation (PSN), or PC (keyboard keys). Takes effect at the next start.",
+        target: Target::ButtonPrompts,
+        choices: &[
+            Choice { text: "xbox", value: 0.0 },
+            Choice { text: "playstation", value: 1.0 },
+            Choice { text: "pc", value: 2.0 },
+        ],
+        when: When::Start("button icons are patched when the title starts"),
+        env: Some("LARP_PROMPTS"),
     },
     Setting {
         key: "scaling_mode",

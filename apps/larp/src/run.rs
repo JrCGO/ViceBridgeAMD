@@ -121,19 +121,29 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Which processors title threads run on, before anything starts one.
+    larp_hle::modules::placement::start();
+    // The settings file before the hooks that read it.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
+    // and PC Keyboard key-cap prompts (after settings::load so F10 menu choice is read):
     //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
-    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=playstation|ps|psn|dualsense: force PlayStation prompts
+    //   LARP_PROMPTS=pc|keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+        let prompts_env = std::env::var("LARP_PROMPTS")
+            .ok()
+            .or_else(|| larp_hle::settings::requested_prompts().map(str::to_owned));
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+            Some("playstation" | "ps" | "psn" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
+            Some("pc" | "keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
             }
@@ -153,14 +163,6 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
-    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
-    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
-    // heap reservation always fits.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
-    // Which processors title threads run on, before anything starts one.
-    larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,
@@ -208,9 +210,10 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
+    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera & world map hooks, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    unsafe { larp_hle::mapmouse::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

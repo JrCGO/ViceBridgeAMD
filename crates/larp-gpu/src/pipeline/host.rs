@@ -1238,14 +1238,25 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+/// The bytes of shader code (none for an absent stage), where they are
+/// (ReVictory: hashed for a blob's name without a copy).
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
     if code.pShaderBytecode.is_null() {
-        return Vec::new();
+        return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    // SAFETY: a translation's own bytes, alive while its shader is (longer
+    // than the description that points at them).
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
+
+/// The root signatures made, by their serialized bytes (ReVictory): the
+/// title's 80,000 pipelines have a few hundred, each made once.
+struct Roots(std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>);
+// SAFETY: D3D12 objects are free-threaded; the map is behind its lock.
+unsafe impl Send for Roots {}
+// SAFETY: as above.
+unsafe impl Sync for Roots {}
+static ROOTS: std::sync::OnceLock<Roots> = std::sync::OnceLock::new();
 
 fn root_signature(
     device: &ID3D12Device,
@@ -1290,6 +1301,12 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let roots = ROOTS.get_or_init(|| Roots(std::sync::Mutex::new(std::collections::HashMap::new())));
+        if let Some(root) = roots.0.lock().unwrap_or_else(|e| e.into_inner()).get(bytes) {
+            return Ok((root.clone(), bytes.to_vec()));
+        }
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        roots.0.lock().unwrap_or_else(|e| e.into_inner()).insert(bytes.to_vec(), root.clone());
+        Ok((root, bytes.to_vec()))
     }
 }

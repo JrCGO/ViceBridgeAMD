@@ -74,7 +74,8 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
     LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("LARP_MNK", "1")));
 /// The mouse may turn the camera while mouse and keyboard is on (`LARP_NATIVE_MOUSE=0` never).
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NATIVE_MOUSE", "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
+static MOUSE_INVERT_Y: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(var_is("LARP_MOUSE_INVERT_Y", "1")));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("LARP_MOUSE_SENS")
@@ -82,10 +83,11 @@ static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
         .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
     AtomicU32::new(sens.to_bits())
 });
-static WHEEL_SENS: LazyLock<f32> = LazyLock::new(|| {
-    var_f32("LARP_WHEEL_SENS")
+static WHEEL_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let sens = var_f32("LARP_WHEEL_SENS")
         .unwrap_or(DEFAULT_WHEEL_SENS)
-        .clamp(0.0005, 0.1)
+        .clamp(0.0005, 0.1);
+    AtomicU32::new(sens.to_bits())
 });
 
 /// Mouse and keyboard is on (`LARP_MNK=1`, or the F10 menu's switch).
@@ -121,8 +123,35 @@ pub fn mouse_sensitivity() -> f32 {
     f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed))
 }
 
+pub fn set_mouse_sensitivity(sens: f32) {
+    let clamped = sens.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
+    MOUSE_SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    tracing::info!(
+        sensitivity = format_args!("{clamped:.5}"),
+        "mouse and keyboard: mouse sensitivity set in menu"
+    );
+}
+
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
+}
+
+pub fn set_mouse_invert_y(on: bool) {
+    MOUSE_INVERT_Y.store(on, Ordering::Relaxed);
+    tracing::info!(on, "mouse and keyboard: invert Y set in menu");
+}
+
+pub fn wheel_sensitivity() -> f32 {
+    f32::from_bits(WHEEL_SENS_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_wheel_sensitivity(sens: f32) {
+    let clamped = sens.clamp(0.0005, 0.1);
+    WHEEL_SENS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    tracing::info!(
+        sensitivity = format_args!("{clamped:.4}"),
+        "mouse and keyboard: wheel sensitivity set in menu"
+    );
 }
 
 /// Sensitivity times `factor` (`[`, `]`), within its bounds; logged.
@@ -153,37 +182,41 @@ const VK_ESCAPE: u8 = 0x1B;
 const VK_TAB: u8 = 0x09;
 const VK_RETURN: u8 = 0x0D;
 const VK_BACK: u8 = 0x08;
+const VK_CAPITAL: u8 = 0x14; // Caps Lock
 const VK_UP: u8 = 0x26;
 const VK_DOWN: u8 = 0x28;
 const VK_LEFT: u8 = 0x25;
 const VK_RIGHT: u8 = 0x27;
 
-/// The stand-in pad's keys (Darner's table): key, button. The letters are
-/// read by where they are on the keyboard ([`pad_key`]).
-const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+/// PC FPS stand-in pad keys: key, button mask. The letters are read by where
+/// they are on the keyboard ([`pad_key`]). Overridden by `bindings.ini` if present.
+const FALLBACK_BUTTONS: [(u8, u32); 23] = [
     (VK_ESCAPE, MENU),
-    (VK_TAB, VIEW),
-    (VK_RETURN, A),
-    (VK_BACK, B),
-    (b'X', X),
-    (b'Y', Y),
+    (VK_TAB, LEFT_SHOULDER),              // Weapon wheel / modal de armas
+    (VK_RETURN, A),                       // Confirm
+    (VK_BACK, B),                         // Back
+    (0x20, A),                            // Space: Jump / Handbrake
+    (b'R', X),                            // R: Reload / Melee
+    (b'C', B),                            // C: Crouch
+    (0xA0, LEFT_STICK),                   // LShift: Sprint
+    (0xA1, LEFT_STICK),                   // RShift: Sprint
+    (0xA2, RIGHT_SHOULDER),               // LCtrl: Cover / se apoiar
+    (0xA3, RIGHT_SHOULDER),               // RCtrl: Cover / se apoiar
+    (VK_CAPITAL, LEFT_STICK | RIGHT_STICK), // CapsLock: Focus / câmera lenta
+    (b'F', Y),                            // F: Enter/Exit vehicle / Interact
+    (b'E', Y),                            // E: Interact
+    (b'Q', RIGHT_SHOULDER),               // Q: Cover (alt)
+    (b'V', VIEW),                         // V: Camera / View
+    (b'M', VIEW),                         // M: Map / View
+    (b'X', X),                            // X: Melee / secondary
+    (b'H', RIGHT_STICK),                  // H: Look behind
     (VK_UP, UP),
     (VK_DOWN, DOWN),
     (VK_LEFT, LEFT),
     (VK_RIGHT, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-    (0x20, A),           // Space
-    (b'R', B),           // reload / back
-    (0xA0, LEFT_STICK),  // LShift
-    (0xA1, LEFT_STICK),  // RShift
-    (0xA2, RIGHT_STICK), // LCtrl
-    (0xA3, RIGHT_STICK), // RCtrl
 ];
 const KEY_LT: u8 = b'Z';
-const KEY_RT: u8 = b'C';
+const KEY_RT: u8 = 0xFF; // Mouse1 (LMB) is RT; never use 0 because pad_key returns 0 for unmapped letters
 const KEY_MOVE_UP: u8 = b'W';
 const KEY_MOVE_DOWN: u8 = b'S';
 const KEY_MOVE_LEFT: u8 = b'A';
@@ -817,7 +850,8 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
                 RAW_DX.swap(0, Ordering::AcqRel),
                 RAW_DY.swap(0, Ordering::AcqRel),
             );
-            let (mut x, mut y) = (w.0 + dx as f32 * *WHEEL_SENS, w.1 - dy as f32 * *WHEEL_SENS);
+            let ws = wheel_sensitivity();
+            let (mut x, mut y) = (w.0 + dx as f32 * ws, w.1 - dy as f32 * ws);
             let len = (x * x + y * y).sqrt();
             if len > 1.0 {
                 (x, y) = (x / len, y / len);
@@ -861,11 +895,34 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
+    let map_open = crate::mapmouse::is_map_active();
+    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open() || map_open;
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
-    let m = mouse_pad(seat);
+    let mut m = mouse_pad(seat);
+    let map = crate::mapmouse::pad();
+    if map.a {
+        m.buttons |= A;
+    }
+    if map.b {
+        m.buttons |= B;
+    }
+    if map.x {
+        m.buttons |= X;
+    }
+    if map.left_shoulder {
+        m.buttons |= LEFT_SHOULDER;
+    }
+    if map.right_shoulder {
+        m.buttons |= RIGHT_SHOULDER;
+    }
+    if map.left_trigger {
+        m.left_trigger = 1.0;
+    }
+    if map.right_trigger {
+        m.right_trigger = 1.0;
+    }
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
         buttons: k.buttons | m.buttons,
