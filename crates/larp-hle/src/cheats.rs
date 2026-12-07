@@ -180,7 +180,13 @@ fn apply_traffic_density(base: usize) {
         unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_ENABLED) as *mut u8, enabled) };
     }
     if orig > 0 {
-        let target = if pct >= 100 { orig } else { (orig * pct) / 100 };
+        let target = match pct {
+            100.. => orig,
+            50 => orig / 2,
+            30 => ((orig * 30) / 100).min(12).max(1),
+            10 => 4,
+            _ => 0,
+        };
         if cur_max != target {
             unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_MAX) as *mut u32, target) };
         }
