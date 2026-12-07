@@ -84,7 +84,13 @@ const SPAWN_POOL: usize = 0xabb_e8c8;
 const VEHMETA_STORE: usize = 0xa92_2f30;
 const METADATA_POOL_BASE: usize = 0xab8_3ec0;
 const TEXT_GET_LOCALIZED: usize = 0x10f_bf80;
-const VEHFACTORY_QUEUE_SPAWN: usize = 0x079_20b0;
+/// `+0x079_20b0(on_spawn, on_fail, desc, extra) -> i32`: vehicle factory spawn queue.
+pub const VEHFACTORY_QUEUE_SPAWN: usize = 0x079_20b0;
+/// `FUN_140a2ecf0` (`CVehiclePopulation` Stage-1 ambient traffic budget):
+/// - `base + 0x6ab_4ce5` (`u8`): ambient traffic enabled flag (`1` = on, `0` = off)
+/// - `base + 0x7f5_6174` (`u32`): desired max ambient traffic vehicles
+const AMBIENT_TRAFFIC_ENABLED: usize = 0x6ab_4ce5;
+const AMBIENT_TRAFFIC_MAX: usize = 0x7f5_6174;
 const STREAMING_REQUEST_LOAD: usize = 0x3b2_5440;
 const STREAMING_IS_LOADED: usize = 0x3b2_54c0;
 const STREAMING_RELEASE_REQ: usize = 0x52d_56f0;
@@ -109,6 +115,10 @@ const ITEMDB_ITEM_LOOKUP: usize = 0x0b1_ed80;
 const NO_TRANSACTION: usize = 0xab3_cd80;
 const GIVE_WEAPON_REASON: u32 = 0x0665_32dd;
 const INVENTORY_AUTO_SLOT: u32 = 0xa121_2100;
+
+// Live Tunable Manager (`DAT_14875b708` + `parStructure`)
+const TUNABLE_MGR: usize = 0x875_b708;
+const TUNABLE_GET_PAR_STRUCT: usize = 0x106_8db0;
 
 const TICK_EVERY: Duration = Duration::from_millis(120);
 const TICK_SENTINEL: u32 = 0xffff_fffe;
@@ -143,7 +153,39 @@ static WARP_IN_SPAWNED: AtomicBool = AtomicBool::new(true);
 static EQUIP_GIVEN_WEAPON: AtomicBool = AtomicBool::new(true);
 static STAMINA_PEAK: AtomicU32 = AtomicU32::new(0);
 static TIME_SCALE_IDX: AtomicUsize = AtomicUsize::new(0);
+// Hardcoded to 3 (`0% (None)`) for testing until traffic + peds are verified at 0%.
+static DENSITY_IDX: AtomicUsize = AtomicUsize::new(3);
+static ORIG_TRAFFIC_MAX: AtomicU32 = AtomicU32::new(0);
 static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
+
+const DENSITY_LEVELS: [(u32, &str); 4] = [
+    (100, "100% (Default)"),
+    (50, "50% (Half)"),
+    (30, "30% (Low)"),
+    (0, "0% (None)"),
+];
+
+fn apply_traffic_density(base: usize) {
+    let pct = DENSITY_LEVELS[DENSITY_IDX.load(Relaxed) % DENSITY_LEVELS.len()].0;
+    let Some(cur_max) = peek(base + AMBIENT_TRAFFIC_MAX, 4).map(|v| v as u32) else {
+        return;
+    };
+    let mut orig = ORIG_TRAFFIC_MAX.load(Relaxed);
+    if orig == 0 && cur_max > 0 && cur_max < 10_000 {
+        ORIG_TRAFFIC_MAX.store(cur_max, Relaxed);
+        orig = cur_max;
+    }
+    if peek(base + AMBIENT_TRAFFIC_ENABLED, 1).is_some() {
+        let enabled: u8 = if pct == 0 { 0 } else { 1 };
+        unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_ENABLED) as *mut u8, enabled) };
+    }
+    if orig > 0 {
+        let target = if pct >= 100 { orig } else { (orig * pct) / 100 };
+        if cur_max != target {
+            unsafe { std::ptr::write_volatile((base + AMBIENT_TRAFFIC_MAX) as *mut u32, target) };
+        }
+    }
+}
 static SAVED_POS: OnceLock<Mutex<Option<[f32; 3]>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
@@ -299,6 +341,7 @@ enum Cheat {
     SavePosition,
     TeleportSaved,
     TeleportOffset { fwd: f32, up: f32, to_ground: bool },
+    DumpPopulationTunables,
 }
 
 /// Called once at startup when the retail image is loaded and `+0x2e5b80` is hooked.
@@ -306,6 +349,7 @@ pub fn start(base: usize) {
     BASE.store(base, Relaxed);
     READY.store(true, Relaxed);
     let _ = START_TIME.get_or_init(Instant::now);
+    sync_ticking();
     tracing::info!(base = format_args!("{base:#x}"), "cheats: F2 mod menu ready");
 }
 
@@ -318,7 +362,8 @@ fn sync_ticking() {
         || NEVER_WANTED.load(Relaxed)
         || VEH_GOD.load(Relaxed)
         || INF_AMMO.load(Relaxed)
-        || INF_STAMINA.load(Relaxed);
+        || INF_STAMINA.load(Relaxed)
+        || DENSITY_IDX.load(Relaxed) != 0;
     TICKING.store(any, Relaxed);
 }
 
@@ -998,6 +1043,116 @@ fn refresh_weapon_catalog(base: usize) -> Result<String, String> {
     Ok(format!("Loaded {count} weapons in {cat_count} categories."))
 }
 
+fn dump_population_tunables(base: usize) -> Result<String, String> {
+    let mgr = peek(base + TUNABLE_MGR, 8).unwrap_or(0) as usize;
+    if mgr == 0 {
+        return Err("Tunable Manager not initialized yet.".to_owned());
+    }
+    let groups_ptr = peek(mgr, 8).unwrap_or(0) as usize;
+    let groups_count = (peek(mgr + 8, 2).unwrap_or(0) as u16).min(2048);
+    if groups_ptr == 0 || groups_count == 0 {
+        return Err("No tunable groups registered yet.".to_owned());
+    }
+
+    type GetParStruct = unsafe extern "system" fn(usize) -> usize;
+    let mut group_names: Vec<String> = Vec::with_capacity(groups_count as usize);
+    let mut matched_groups = 0usize;
+    let mut matched_fields = 0usize;
+
+    for gi in 0..groups_count {
+        let group_ptr = peek(groups_ptr + gi as usize * 8, 8).unwrap_or(0) as usize;
+        if group_ptr == 0 {
+            continue;
+        }
+        let name_ptr = peek(group_ptr + 8, 8).unwrap_or(0) as usize;
+        let name = read_cstr(name_ptr, 128).unwrap_or_else(|| format!("Group#{gi}"));
+        let items_ptr = peek(group_ptr + 0x10, 8).unwrap_or(0) as usize;
+        let items_count = (peek(group_ptr + 0x18, 2).unwrap_or(0) as u16).min(512);
+        group_names.push(format!("{name}({items_count})"));
+
+        let low = name.to_ascii_lowercase();
+        let interesting = ["pop", "traf", "veh", "ped", "crowd", "amb", "scen", "budget", "spawn", "dens"]
+            .iter()
+            .any(|k| low.contains(k));
+        if !interesting || items_ptr == 0 {
+            continue;
+        }
+        matched_groups += 1;
+        for oi in 0..items_count {
+            let obj = peek(items_ptr + oi as usize * 8, 8).unwrap_or(0) as usize;
+            if obj == 0 {
+                continue;
+            }
+            let obj_hash = peek(obj + 8, 4).unwrap_or(0) as u32;
+            let root_struct = unsafe { game::<GetParStruct>(base, TUNABLE_GET_PAR_STRUCT)(obj) };
+            if root_struct == 0 {
+                continue;
+            }
+            let root_size = peek(root_struct + 0x70, 4).unwrap_or(0) as u32;
+            if root_size == 0 || root_size > 0x10_0000 {
+                continue;
+            }
+            let mut cur_struct = root_struct;
+            let mut seen_offsets: HashSet<u32> = HashSet::new();
+            let mut field_summary: Vec<String> = Vec::new();
+            for _ in 0..8 {
+                if cur_struct == 0 {
+                    break;
+                }
+                let members_ptr = peek(cur_struct + 0x20, 8).unwrap_or(0) as usize;
+                let members_count = (peek(cur_struct + 0x28, 2).unwrap_or(0) as u16).min(512);
+                if members_ptr != 0 {
+                    for mi in 0..members_count {
+                        let member = peek(members_ptr + mi as usize * 8, 8).unwrap_or(0) as usize;
+                        if member == 0 {
+                            continue;
+                        }
+                        let data = peek(member + 8, 8).unwrap_or(0) as usize;
+                        if data == 0 {
+                            continue;
+                        }
+                        let off_u64 = peek(data + 0x10, 8).unwrap_or(u64::MAX);
+                        if off_u64 >= u64::from(root_size) {
+                            continue;
+                        }
+                        let off = off_u64 as u32;
+                        if !seen_offsets.insert(off) {
+                            continue;
+                        }
+                        let name_hash = peek(data + 0x18, 4).unwrap_or(0) as u32;
+                        let mtype = peek(data + 0x1c, 1).unwrap_or(0xff) as u8;
+                        let val_str = match mtype {
+                            0 => peek(obj + off as usize, 1).map(|v| format!("bool={}", v != 0)),
+                            5 | 6 => peek(obj + off as usize, 4).map(|v| format!("i32={}", v as u32 as i32)),
+                            7 => peek(obj + off as usize, 4).map(|v| format!("f32={:.3}", f32::from_bits(v as u32))),
+                            _ => None,
+                        };
+                        if let Some(vs) = val_str {
+                            matched_fields += 1;
+                            if field_summary.len() < 40 {
+                                field_summary.push(format!("+{off:#x}(h={name_hash:#010x},{vs})"));
+                            }
+                        }
+                    }
+                }
+                cur_struct = peek(cur_struct + 8, 8).unwrap_or(0) as usize;
+            }
+            tracing::info!(
+                group = %name,
+                oi,
+                obj_hash = format_args!("{obj_hash:#010x}"),
+                fields = %field_summary.join(" "),
+                "tunable_scan: population candidate"
+            );
+        }
+    }
+
+    for chunk in group_names.chunks(25) {
+        tracing::info!(groups = %chunk.join(", "), "tunable_scan: group list");
+    }
+    Ok(format!("Logged {groups_count} tunable groups ({matched_groups} pop candidates, {matched_fields} fields)."))
+}
+
 fn give_weapon(base: usize, ped: usize, hash: u32, equip: bool) -> Result<String, String> {
     if hash == 0 {
         return Err("Select a weapon first.".to_owned());
@@ -1489,6 +1644,10 @@ fn periodic_tick(base: usize) {
     if INF_STAMINA.load(Relaxed) && ped != 0 {
         let _ = refill_stamina_once(base, ped);
     }
+
+    if DENSITY_IDX.load(Relaxed) != 0 || ORIG_TRAFFIC_MAX.load(Relaxed) != 0 {
+        apply_traffic_density(base);
+    }
 }
 
 fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
@@ -1502,6 +1661,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::RevealMap(_)
             | Cheat::RefreshVehicles
             | Cheat::RefreshWeapons
+            | Cheat::DumpPopulationTunables
             | Cheat::GodMode(false)
             | Cheat::NeverWanted(false)
             | Cheat::VehicleGodMode(false)
@@ -1676,6 +1836,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::SavePosition => save_current_position(base),
         Cheat::TeleportSaved => teleport_to_saved(base, ped),
         Cheat::TeleportOffset { fwd, up, to_ground } => teleport_offset(base, ped, fwd, up, to_ground),
+        Cheat::DumpPopulationTunables => dump_population_tunables(base),
     }
 }
 
@@ -1701,6 +1862,7 @@ enum ItemKind {
     Action(Cheat),
     Toggle(&'static AtomicBool, fn(bool) -> Cheat),
     TimeScale,
+    TrafficDensity,
 }
 
 const ITEMS: &[MenuItem] = &[
@@ -1724,6 +1886,7 @@ const ITEMS: &[MenuItem] = &[
     MenuItem { group: "World", label: "Freeze Time", kind: ItemKind::Toggle(&FREEZE_TIME, Cheat::FreezeTime) },
     MenuItem { group: "World", label: "Time Scale", kind: ItemKind::TimeScale },
     MenuItem { group: "World", label: "Reveal Full Map", kind: ItemKind::Toggle(&REVEAL_MAP, Cheat::RevealMap) },
+    MenuItem { group: "World", label: "Traffic Density", kind: ItemKind::TrafficDensity },
 ];
 
 struct MenuState {
@@ -1952,6 +2115,18 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
                         g.status = format!("Setting Time Scale -> {label}...");
                         enqueue(Cheat::SetTimeScale(val));
                     }
+                    ItemKind::TrafficDensity => {
+                        let cur = DENSITY_IDX.load(Relaxed);
+                        let next = if fire & LEFT != 0 {
+                            (cur + DENSITY_LEVELS.len() - 1) % DENSITY_LEVELS.len()
+                        } else {
+                            (cur + 1) % DENSITY_LEVELS.len()
+                        };
+                        DENSITY_IDX.store(next, Relaxed);
+                        sync_ticking();
+                        let (_, label) = DENSITY_LEVELS[next];
+                        g.status = format!("Traffic Density set to {label}.");
+                    }
                 }
                 dirty = true;
             }
@@ -2063,10 +2238,12 @@ fn show(g: &MenuState) {
                     ItemKind::Action(_) => "[RUN]".to_owned(),
                     ItemKind::Toggle(flag, _) => if flag.load(Relaxed) { "[ON]".to_owned() } else { "[OFF]".to_owned() },
                     ItemKind::TimeScale => TIME_SCALES[TIME_SCALE_IDX.load(Relaxed)].1.to_owned(),
+                    ItemKind::TrafficDensity => DENSITY_LEVELS[DENSITY_IDX.load(Relaxed)].1.to_owned(),
                 };
                 let val_tone = match item.kind {
                     ItemKind::Toggle(flag, _) if flag.load(Relaxed) => Tone::Now,
                     ItemKind::TimeScale if TIME_SCALE_IDX.load(Relaxed) != 0 => Tone::Now,
+                    ItemKind::TrafficDensity if DENSITY_IDX.load(Relaxed) != 0 => Tone::Now,
                     _ => if selected { Tone::Value } else { Tone::Dim },
                 };
                 rows.push(Row {

@@ -2523,8 +2523,6 @@ pub fn cheats(blake3_hex: &str, base: usize) {
         tracing::info!("hook: cheats F2 mod menu skipped (non-retail build)");
         return;
     }
-    // SAFETY: retail image mapped at `base`, no title code runs yet;
-    // `hook_entry` verifies the 5-byte prologue before patching.
     match unsafe {
         larp_loader::callhook::hook_entry(
             base + larp_hle::cheats::RUN_IN_PHASE,
