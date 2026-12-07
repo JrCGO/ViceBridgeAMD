@@ -86,9 +86,9 @@ const METADATA_POOL_BASE: usize = 0xab8_3ec0;
 const TEXT_GET_LOCALIZED: usize = 0x10f_bf80;
 /// `+0x079_20b0(on_spawn, on_fail, desc, extra) -> i32`: vehicle factory spawn queue.
 pub const VEHFACTORY_QUEUE_SPAWN: usize = 0x079_20b0;
-/// `FUN_140a2ecf0` (`CVehiclePopulation` Stage-1 ambient traffic budget):
-/// - `base + 0x6ab_4ce5` (`u8`): ambient traffic enabled flag (`1` = on, `0` = off)
-/// - `base + 0x7f5_6174` (`u32`): desired max ambient traffic vehicles
+/// `FUN_140a2ecf0` (`CVehiclePopulation` Stage-1 ambient road traffic budget):
+/// - `base + 0x6ab_4ce5` (`u8`): ambient road traffic enabled flag (`1` = on, `0` = off)
+/// - `base + 0x7f5_6174` (`u32`): desired max ambient road traffic vehicles
 const AMBIENT_TRAFFIC_ENABLED: usize = 0x6ab_4ce5;
 const AMBIENT_TRAFFIC_MAX: usize = 0x7f5_6174;
 const STREAMING_REQUEST_LOAD: usize = 0x3b2_5440;
@@ -153,8 +153,7 @@ static WARP_IN_SPAWNED: AtomicBool = AtomicBool::new(true);
 static EQUIP_GIVEN_WEAPON: AtomicBool = AtomicBool::new(true);
 static STAMINA_PEAK: AtomicU32 = AtomicU32::new(0);
 static TIME_SCALE_IDX: AtomicUsize = AtomicUsize::new(0);
-// Hardcoded to 3 (`0% (None)`) for testing until traffic + peds are verified at 0%.
-static DENSITY_IDX: AtomicUsize = AtomicUsize::new(3);
+static DENSITY_IDX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRAFFIC_MAX: AtomicU32 = AtomicU32::new(0);
 static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
 
