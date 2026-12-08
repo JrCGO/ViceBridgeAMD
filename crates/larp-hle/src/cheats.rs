@@ -245,81 +245,6 @@ struct WeaponEntry {
 
 static WEAPONS: OnceLock<Mutex<Vec<WeaponEntry>>> = OnceLock::new();
 static WEAPON_CATEGORIES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-/// Unlimited GTA5-style weapon arsenal: every weapon given via cheats is kept
-/// here and can be hot-swapped at any time with PageUp/PageDown or Alt+1..9.
-static ARSENAL: OnceLock<Mutex<(Vec<u32>, usize)>> = OnceLock::new();
-static ARSENAL_HELD: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-
-fn arsenal_add(hash: u32) {
-    let lock = ARSENAL.get_or_init(|| Mutex::new((Vec::new(), 0)));
-    if let Ok(mut guard) = lock.lock() {
-        if let Some(pos) = guard.0.iter().position(|&h| h == hash) {
-            guard.1 = pos;
-        } else {
-            guard.0.push(hash);
-            guard.1 = guard.0.len() - 1;
-        }
-    }
-}
-
-fn poll_arsenal_hotkeys(pad_held: u32, pad_pressed: u32) {
-    if !READY.load(Relaxed) {
-        return;
-    }
-    let key_down = |vk: i32| -> bool {
-        // SAFETY: Win32 key state query.
-        unsafe { (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16) & 0x8000 != 0 }
-    };
-    let mut mask = 0u16;
-    if key_down(0x21) { mask |= 1 << 0; } // VK_PRIOR (PageUp)
-    if key_down(0x22) { mask |= 1 << 1; } // VK_NEXT  (PageDown)
-    let alt = key_down(0x12); // VK_MENU (Alt)
-    if alt {
-        for d in 0..9 {
-            if key_down(0x31 + d) {
-                mask |= 1 << (2 + d);
-            }
-        }
-    }
-    let prev = ARSENAL_HELD.swap(mask, Relaxed);
-    let mut pressed = mask & !prev;
-    // Controller combo: hold LB/L1 (PREV_PAGE) + tap D-Pad Right / Left
-    if pad_held & PREV_PAGE != 0 {
-        if pad_pressed & RIGHT != 0 {
-            pressed |= 1 << 0;
-        } else if pad_pressed & LEFT != 0 {
-            pressed |= 1 << 1;
-        }
-    }
-    if pressed == 0 {
-        return;
-    }
-    let Some(lock) = ARSENAL.get() else { return };
-    let Ok(mut guard) = lock.lock() else { return };
-    let len = guard.0.len();
-    if len == 0 {
-        return;
-    }
-    let next_idx = if pressed & (1 << 0) != 0 {
-        (guard.1 + 1) % len
-    } else if pressed & (1 << 1) != 0 {
-        (guard.1 + len - 1) % len
-    } else {
-        let mut chosen = None;
-        for d in 0..9 {
-            if pressed & (1 << (2 + d)) != 0 && d < len {
-                chosen = Some(d);
-                break;
-            }
-        }
-        let Some(idx) = chosen else { return };
-        idx
-    };
-    guard.1 = next_idx;
-    let hash = guard.0[next_idx];
-    drop(guard);
-    enqueue(Cheat::GiveWeapon { hash, equip: true });
-}
 
 fn weapon_list() -> &'static Mutex<Vec<WeaponEntry>> {
     WEAPONS.get_or_init(|| Mutex::new(Vec::new()))
@@ -1336,7 +1261,6 @@ fn give_weapon(base: usize, ped: usize, hash: u32, equip: bool) -> Result<String
     if tx_id == refused_id {
         return Err("Game refused weapon (inventory full or restricted).".to_owned());
     }
-    arsenal_add(hash);
     Ok(if ammo_count > 0 {
         format!("Gave weapon ({ammo_count} ammo).")
     } else {
@@ -2354,7 +2278,6 @@ pub fn input(held: u32, toggle_bit: u32, anything: bool) -> bool {
     }
 
     if !g.open {
-        poll_arsenal_hotkeys(held, pressed);
         if g.swallow && anything {
             return true;
         }
