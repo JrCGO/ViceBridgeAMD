@@ -298,6 +298,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
+        // V26 (LARP_V26_SAVE_WRITER, off): queued saves get up to 900 ms.
+        super::xgamesave::drain_async_saves(std::time::Duration::from_millis(900));
         if let Some(then) = then.take() {
             then();
         }

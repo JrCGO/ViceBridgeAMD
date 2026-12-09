@@ -800,7 +800,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        let effective = effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa);
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
+        }
+        match effective {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -914,6 +918,9 @@ pub unsafe fn asking(manager: usize) {
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
+            if o.def.key == "frame_rate" {
+                larp_gpu::frame::setting_rate(v as u32);
+            }
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }

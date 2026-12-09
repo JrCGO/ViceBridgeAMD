@@ -366,6 +366,12 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
     n[0]
 }
 
+/// Returns whether `heap` currently points to a registered live shader-visible heap.
+pub(crate) fn is_live_shader_heap(heap: usize) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().any(|&(_, _, h)| h == heap)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -587,7 +593,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1508,7 +1514,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());

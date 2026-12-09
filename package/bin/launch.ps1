@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; prompts = 'auto'; mouse_sens = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = '2'; game_taa = 'auto' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; prompts = 'auto'; mouse_sens = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = '2'; game_taa = 'auto'; vicebridge_opts = 'off'; seam_native = 'off'; dstorage_bg = 'off'; zero_log = 'off' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -113,6 +113,18 @@ if ($opt['byte_views'] -notin 'default', 'off') {
 if ($opt['shader_replace'] -notin 'on', 'off') {
     throw "${ini}: shader_replace is on or off, not $($opt['shader_replace'])"
 }
+if ($opt['vicebridge_opts'] -notin 'off', 'on') {
+    throw "${ini}: vicebridge_opts is off or on, not $($opt['vicebridge_opts'])"
+}
+if ($opt['seam_native'] -notin 'off', 'on') {
+    throw "${ini}: seam_native is off or on, not $($opt['seam_native'])"
+}
+if ($opt['dstorage_bg'] -notin 'off', 'on') {
+    throw "${ini}: dstorage_bg is off or on, not $($opt['dstorage_bg'])"
+}
+if ($opt['zero_log'] -notin 'off', 'on') {
+    throw "${ini}: zero_log is off or on, not $($opt['zero_log'])"
+}
 
 # Intel XeSS frame generation: Intel's own SDK release, fetched once into bin\xess when xess_fg asks for it
 # (pinned and checked against its SHA-256; not shipped: Intel's licence, and 77 MB). Only its two DLLs and the licence.
@@ -177,6 +189,31 @@ if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] 
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
 if ($opt['byte_views'] -eq 'off') { $env:LARP_BYTE_VIEWS = '0' }
 if ($opt['shader_replace'] -eq 'off') { $env:LARP_SHADER_REPLACE = '0' }
+if ($opt['vicebridge_opts'] -eq 'on') {
+    $env:LARP_V23_ANTILAG2 = '1'
+    $env:LARP_V24_HIRES_TIMER = '1'
+    $env:LARP_EVEN_PACING = '1'
+    $env:LARP_V26_SAVE_WRITER = '1'
+    $env:LARP_LOW_ROOM_MB = '512'
+    $env:LARP_V22_FG_PACING = '1'
+    $env:LARP_V27_FG_OUTPUT_CAP = '1'
+    $env:LARP_OPT_ASYNC_WORLD_PSOS = '1'
+    $env:LARP_V16_ZLIB_CACHE = '1'
+    $env:LARP_V20_MIPS_BC = '1'
+}
+if ($opt['seam_native'] -eq 'on') {
+    $env:LARP_V35_DISPATCHER = '1'
+    $env:LARP_V36_PLAIN_READ = '1'
+    $env:LARP_T33_SEAM_REC = '1'
+}
+if ($opt['dstorage_bg'] -eq 'on') {
+    $env:LARP_T34_DSTORAGE_BG = '1'
+}
+if ($opt['zero_log'] -eq 'on') {
+    $env:LARP_LOG = 'off'
+    $env:RUST_LOG = 'off'
+    $env:LARP_D3D12_DRED = ''
+}
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null

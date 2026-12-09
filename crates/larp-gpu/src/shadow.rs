@@ -136,6 +136,11 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
+    /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`) from `start`: last journal
+    /// mark + 1 seen when all pages in the chunk were verified fresh.
+    verified: Mutex<Vec<u64>>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1960,6 +1965,8 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
+            verified: Mutex::new(Vec::new()),
         }
     }
 
@@ -2005,6 +2012,17 @@ impl Shadow {
             }
             buffer
         });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
+        });
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
@@ -2016,6 +2034,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2969,7 +2988,13 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let res = if crate::cold_skip::mode() != 0 {
+                crate::watch::writes_with_marks(from, to)
+                    .map(|(now, written, marks)| (now, written, Some(marks)))
+            } else {
+                crate::watch::writes(from, to).map(|(now, written)| (now, written, None))
+            };
+            if let Some((now, written, marks)) = res {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2978,7 +3003,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, &written, marks.as_deref());
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3005,38 +3030,66 @@ impl Shadow {
 
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    /// asking), whole pages within the buffer. When `marks` is `Some`,
+    /// skips unchanged 2 MiB chunks in O(1) (`LARP_COLD_SKIP`).
+    fn copy_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        marks: Option<&[(usize, u64)]>,
+    ) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chunks = marks.map(|m| {
+            crate::cold_skip::Chunks::new(&mut verified, base..base + copied.len(), m)
+        });
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        for span in crate::cold_skip::spans(from / PAGE, last) {
+            if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
+                if let Some(first) = run.take() {
+                    bytes += self.copy((first * PAGE).max(from), (span.start * PAGE).min(to));
+                }
+                while writes.peek().is_some_and(|&&(p, _)| p < span.end) {
                     writes.next();
-                    w
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
-                    crate::askwhy::said(y - x);
+                continue;
+            }
+            let mut all_fresh = true;
+            for page in span.clone() {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                if *at == 0 || write > *at {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                        crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
+                        crate::askwhy::said(y - x);
+                    }
+                    // A page only partly in the range is copied in part: it
+                    // stays stale for the rest.
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    run.get_or_insert(page);
+                } else if let Some(first) = run.take() {
+                    bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
                 }
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                all_fresh &= crate::cold_skip::fresh(*at, write);
+            }
+            if let Some(c) = chunks.as_mut() {
+                c.walked(&span, all_fresh);
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.

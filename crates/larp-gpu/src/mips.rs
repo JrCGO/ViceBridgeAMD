@@ -1581,6 +1581,7 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    kept_frame: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -1649,7 +1650,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_frame: 0, bytes: 0, hashes });
         true
     }
 
@@ -1668,6 +1669,9 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        if crate::v20mips::on() {
+            s.kept_frame = crate::frame::current();
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1713,17 +1717,47 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let mut bc_left: std::collections::VecDeque<u64> = if crate::v20mips::on() {
+            crate::v20mips::aged_block_ticks(
+                self.kept.iter().map(|(&tick, name)| {
+                    let (f, fmt) = self.by_name.get(name).map_or((0, u32::MAX), |s| {
+                        (s.kept_frame, crate::v20mips::format_of(&s.key))
+                    });
+                    (tick, f, fmt)
+                }),
+                frame,
+            )
+            .into()
+        } else {
+            std::collections::VecDeque::new()
+        };
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_one(frame, &mut bc_left) else { break };
             free += bytes;
         }
+    }
+
+    fn drop_one(
+        &mut self,
+        frame: u64,
+        bc_left: &mut std::collections::VecDeque<u64>,
+    ) -> Option<u64> {
+        while let Some(tick) = bc_left.pop_front() {
+            let Some(name) = self.kept.remove(&tick) else { continue };
+            return self.forget(&name, frame);
+        }
+        self.drop_oldest(frame)
     }
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        self.forget(&name, frame)
+    }
+
+    fn forget(&mut self, name: &Name, frame: u64) -> Option<u64> {
+        let s = self.by_name.remove(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);

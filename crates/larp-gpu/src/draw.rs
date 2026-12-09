@@ -2086,6 +2086,18 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Snapshot of list, live, staged, and barrier epochs for seam table caching.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeamTableEpoch {
+    pub(crate) list_id: u64,
+    pub(crate) part: u64,
+    pub(crate) live: u64,
+    pub(crate) moved: u64,
+    pub(crate) emptied: [u64; 3],
+    pub(crate) heap_key: usize,
+    pub(crate) stores: bool,
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
@@ -2652,6 +2664,288 @@ impl State {
         self.set_again(list);
     }
 
+    /// Writes `words` into `list`'s scratch buffer and returns `(host_gpu_table_ptr, byte_offset)`
+    /// for the T3.3 direct compute seam (`crate::seam_direct`).
+    pub(crate) fn seam_put_list(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(u64, u64)> {
+        let (chunk, offset) = self.put(list, heap_key, host, words)?;
+        let view = self.list_views.get(&(heap_key, chunk)).copied()?;
+        Some((host.gpu_handle(view).ptr, offset))
+    }
+
+    /// V38 dirty-guided host binding for a direct compute or graphics seam
+    /// command: emits `SetDescriptorHeaps`, root signature, and `SetPipelineState`
+    /// only when the host list's cached state differs, notes render targets
+    /// for graphics draws, and invalidates `sent` root tracking for the bound kind.
+    pub(crate) fn seam_prepare_bind(
+        &mut self,
+        list: &HostList,
+        heaps: [usize; 2],
+        host_heaps: [Option<ID3D12DescriptorHeap>; 2],
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        name: &str,
+        compute: bool,
+    ) {
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        let l = &list.list;
+        if self.host_heaps != heaps {
+            host_heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: open host list and shader-visible heaps kept for list lifetime.
+            unsafe { l.SetDescriptorHeaps(&host_heaps) };
+            self.host_heaps = heaps;
+            self.host_roots = [0; 2];
+            self.sent.begin(false);
+            self.sent.begin(true);
+        }
+        let kind_idx = usize::from(compute);
+        let root_raw = root.as_raw() as usize;
+        if self.host_roots[kind_idx] != root_raw {
+            // SAFETY: open host list and live root signature kept below.
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(root);
+                } else {
+                    l.SetGraphicsRootSignature(root);
+                }
+            }
+            self.host_roots[kind_idx] = root_raw;
+            list.keep(root);
+        }
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            // SAFETY: open host list and live pipeline kept below.
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso_raw;
+            list.used_pipeline(name);
+            list.keep(pso);
+            list.keep(root);
+        }
+        if !compute {
+            self.targets_used(list);
+        }
+        self.sent.begin(compute);
+    }
+
+    /// Verifies host graphics state matches `title` cleanly (`!pass_state_left`,
+    /// same `pipeline`, no partial quad sample mask). Returns `Ok(false)` when
+    /// the quad mask culls the draw with zero stores.
+    pub(crate) fn seam_can_gfx_direct(
+        &mut self,
+        list: &HostList,
+        title: usize,
+    ) -> Result<bool, crate::seam_read::Refusal> {
+        if list.pass_state_left() || self.pipeline != title {
+            return Err(crate::seam_read::Refusal::PipelineMismatch);
+        }
+        if self.masked_out() {
+            return Ok(false);
+        }
+        if let Some(p) = crate::pipeline::host_pipeline(title as This)
+            && !matches!(self.quad_class(p), Quad::Whole)
+        {
+            return Err(crate::seam_read::Refusal::PipelineOdd("uses quad mask"));
+        }
+        Ok(true)
+    }
+
+    /// Begins staged descriptor tracking on `list` for the T3.3 direct seam
+    /// and returns `(staged_here, epoch)`.
+    pub(crate) fn seam_begin_stage(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        stores: bool,
+    ) -> (bool, SeamTableEpoch) {
+        let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let moved = crate::descriptor::stage::moved();
+        let live = self.live.begin();
+        self.seen.begin(list, live);
+        self.seen.refreshes_now(list);
+        self.seen.textures_now(list);
+        self.seen.objects_now();
+        STORES.set(stores);
+        let epoch = SeamTableEpoch {
+            list_id: list.id(),
+            part: self.part,
+            live,
+            moved,
+            emptied: [
+                self.seen.buffers_emptied,
+                self.seen.textures_emptied,
+                self.seen.objects_emptied,
+            ],
+            heap_key,
+            stores,
+        };
+        (staged_here, epoch)
+    }
+
+    /// Restores `STORES` after a direct seam table resolution batch.
+    #[inline]
+    pub(crate) fn seam_end_stage(&mut self) {
+        STORES.set(true);
+    }
+
+    /// Resolves a title descriptor handle via `descriptor::stage` (`quick` atomic
+    /// slot lookup -> `take` -> `table_constants` -> `single` fallback) returning
+    /// `(host_slot, cacheable)`.
+    pub(crate) fn seam_resolve_handle(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+    ) -> Option<(u32, bool)> {
+        use crate::descriptor::stage::{self, Got};
+        let record = crate::descriptor::staged_record(handle);
+        if staged_here
+            && let Some(r) = &record
+            && let Some(q) = stage::quick(r)
+            && let Some(n) = stage::numbered(q.index)
+            && self.seen.named.test(n)
+            && self.seen.ready(list, n, kind, q.texture).is_some()
+        {
+            return Some((q.index, true));
+        }
+        let view = match record {
+            Some(r) if staged_here => match stage::take(&r, &self.live) {
+                Got::Staged(taken) => {
+                    #[cfg(feature = "diagnostics")]
+                    let why = taken.why();
+                    #[cfg(not(feature = "diagnostics"))]
+                    let why = 0;
+                    let index = taken.index();
+                    let n = stage::numbered(index);
+                    if let Some(n) = n {
+                        self.seen.named.set(n);
+                    }
+                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let steady_ok = if let Some(n) = n
+                        && self.seen.ready(list, n, kind, texture).is_some()
+                    {
+                        true
+                    } else if let Some(steady) = readable(list, kind, taken.view(), Some(&taken))
+                        && let Some(n) = n
+                        && why == 0
+                    {
+                        self.seen.made_ready(list, n, steady);
+                        true
+                    } else {
+                        false
+                    };
+                    return Some((index, steady_ok && why == 0));
+                }
+                Got::Direct(view) | Got::Other(view) => Some(view),
+                Got::Refused(view) => {
+                    let index = self.single(heap_key, host)?;
+                    host.make_null_for(index, &view);
+                    readable(list, kind, &view, None);
+                    return Some((index, false));
+                }
+                Got::Gone => None,
+            },
+            _ => crate::descriptor::view(handle),
+        };
+        match view {
+            Some(View::Constant(address, size)) => self
+                .seam_resolve_cbv(list, host, heap_key, address, size)
+                .map(|w| (w, false)),
+            Some(v) => {
+                let index = self.single(heap_key, host)?;
+                if let Some(resource) = host.make_held(index, &v) {
+                    self.held.push(HeldResource(resource));
+                }
+                readable(list, kind, &v, None);
+                Some((index, false))
+            }
+            None => Some((host.title_null(), true)),
+        }
+    }
+
+    /// Resolves a table constant-buffer view `(address, size)` into either a
+    /// heap-view encoded word (`CONSTANTS_IN_HEAP | units`) or a single raw
+    /// view slot on the list's scratch memory.
+    pub(crate) fn seam_resolve_cbv(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        address: u64,
+        size: u32,
+    ) -> Option<u32> {
+        if address == 0 || size == 0 {
+            return self.null_constants(heap_key, host);
+        }
+        match table_constants(list, host, &mut self.memo, address, size) {
+            Some(Constants::InHeap(units)) => {
+                Some(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+            }
+            Some(Constants::At(buffer, offset)) => {
+                let index = self.single(heap_key, host)?;
+                host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                Some(index)
+            }
+            None => Some(host.title_null()),
+        }
+    }
+
+    /// Increments the dispatch counter once per direct compute seam dispatch.
+    #[inline]
+    pub(crate) fn seam_finish_dispatch(&mut self) {
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records completion of a direct graphics/mesh seam draw.
+    #[inline]
+    pub(crate) fn seam_finish_draw(&mut self, list: &HostList) {
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.queried(list, true);
+    }
+
+    /// Exposes [`State::heap_buffers`] (`SLOT_STRIDES`, SRV `t255`) for `seam_direct`
+    /// once `seam_prepare_bind` has synced `self.heaps`.
+    #[inline]
+    pub(crate) fn seam_heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        self.heap_buffers(list)
+    }
+
+    /// Resolves a title root SRV address for `seam_direct` using the same
+    /// shadow/upload/zero-fallback path as [`State::bind`].
+    #[inline]
+    pub(crate) fn seam_resolve_root_srv(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        biased: bool,
+    ) -> Option<u64> {
+        let gpu = if address == 0 {
+            None
+        } else {
+            self.root_srv(list, address, 0, biased)
+        };
+        gpu.or_else(crate::shadow::zeros)
+    }
+
+    /// Looks up the shadow buffer backing 12 bytes of compute/mesh indirect arguments.
+    #[inline]
+    pub(crate) fn seam_indirect_shadow(
+        &mut self,
+        addr: u64,
+    ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.memo.find(addr, 12, Asker::Indirect)
+    }
+
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
@@ -2878,6 +3172,14 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        #[cfg(not(feature = "diagnostics"))]
+        if slots == 0 && !indexed {
+            if !self.input_copies.is_empty() {
+                self.input_copies.retain(|c| c.0);
+                self.input_vertex = None;
+            }
+            return true;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -6725,7 +7027,7 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
-fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+pub(crate) fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -6736,7 +7038,7 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.

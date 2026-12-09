@@ -584,6 +584,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         raise_maker(p);
         if !p.lasting()
+            && !p.computes()
+            && async_world_psos()
+            && STEADY_WORLD_FRAMES.load(Ordering::Relaxed) >= STEADY_WORLD_THRESHOLD
+        {
+            // T1.6 / E21 (LARP_OPT_ASYNC_WORLD_PSOS=1, opt-in): queued for the
+            // workers; the draw is skipped this frame instead of blocking.
+            ASYNC_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        } else if !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -597,6 +605,37 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Consecutive presented frames with >= 500 draws (steady 3D world).
+static STEADY_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
+const STEADY_WORLD_THRESHOLD: u64 = 120;
+/// Draws skipped by E21 instead of waiting for their pipeline.
+static ASYNC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Called once per present with the number of draws recorded in that frame.
+pub(crate) fn note_present(frame_draws: u64) {
+    if frame_draws >= 500 {
+        let cur = STEADY_WORLD_FRAMES.load(Ordering::Relaxed);
+        if cur < STEADY_WORLD_THRESHOLD {
+            STEADY_WORLD_FRAMES.store(cur + 1, Ordering::Relaxed);
+        }
+    } else if STEADY_WORLD_FRAMES.load(Ordering::Relaxed) != 0 {
+        STEADY_WORLD_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+/// `LARP_OPT_ASYNC_WORLD_PSOS=1` (default OFF).
+fn async_world_psos() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_OPT_ASYNC_WORLD_PSOS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true")
+        );
+        tracing::info!("pipelines: async world PSOs (LARP_OPT_ASYNC_WORLD_PSOS, E21): {}", if on { "on" } else { "off" });
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

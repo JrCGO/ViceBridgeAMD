@@ -2396,6 +2396,23 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Validates that `res_ptr` is a live `Resource` COM wrapper backed by memory
+/// (not a handle-only texture) and returns `(cpu_addr, byte_width)` for a buffer.
+pub(crate) fn checked_buffer_bytes(res_ptr: u64) -> Option<(u64, u64)> {
+    if !crate::seam_read::range_in_user(res_ptr, std::mem::size_of::<Object>() as u64) {
+        return None;
+    }
+    // SAFETY: `res_ptr` lies in user space; comparing its vtable pointer against
+    // our static `RESOURCE_FUNCTIONS` table verifies it is a live `Resource`.
+    let obj = unsafe { &*(res_ptr as This) };
+    if !std::ptr::eq(obj.table(), RESOURCE_FUNCTIONS.0.as_ptr()) {
+        return None;
+    }
+    let r = resource(res_ptr as This);
+    (r.desc.dimension == BUFFER && !matches!(r.backing, Backing::Handle(_)))
+        .then(|| (r.data() as u64, r.desc.width))
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {

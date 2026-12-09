@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -24,6 +24,111 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
+/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(250);
+
+/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
+/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait.is_zero() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+/// `LARP_V24_HIRES_TIMER=1`: uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// for the coarse wait in [`sleep_then_spin`] instead of `std::thread::sleep`,
+/// falling back to `std::thread::sleep` if unavailable. Off by default.
+fn hires_timer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_V24_HIRES_TIMER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: high-resolution waitable timer enabled (LARP_V24_HIRES_TIMER=1)");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn wait_hires_timer(coarse: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, WaitForSingleObject,
+    };
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+    struct Timer(HANDLE);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: valid waitable timer handle owned by this thread-local.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    std::thread_local! {
+        static TIMER: Option<Timer> = {
+            // SAFETY: creates an unnamed manual/synchronization high-res waitable timer.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            (!h.is_null()).then_some(Timer(h))
+        };
+    }
+
+    let ticks_100ns = (coarse.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+    let due_time = -ticks_100ns;
+    TIMER.with(|slot| {
+        let Some(timer) = slot.as_ref() else {
+            return false;
+        };
+        // SAFETY: `due_time` is valid relative 100ns interval; `timer.0` is live.
+        let ok = unsafe {
+            SetWaitableTimer(timer.0, &due_time, 0, None, std::ptr::null(), 0) != 0
+        };
+        if !ok {
+            return false;
+        }
+        // SAFETY: waits for the timer we just armed.
+        unsafe { WaitForSingleObject(timer.0, INFINITE) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+fn wait_hires_timer(_coarse: Duration) -> bool {
+    false
+}
+
+/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// `wait` is zero.
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (coarse, _) = sleep_spin_split(wait);
+    if !coarse.is_zero() && !(hires_timer_enabled() && wait_hires_timer(coarse)) {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -54,6 +159,65 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
+static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
+
+fn rate_above_sixty() -> Option<u32> {
+    std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))
+        .filter(|rate| (61..=1000).contains(rate))
+}
+
+fn selected_interval(interval: Duration) -> Duration {
+    rate_above_sixty()
+        .filter(|_| interval <= SIXTIETH)
+        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
+}
+
+fn start_clock(interval: Duration) {
+    let interval = porto_fgpace::base_interval(
+        interval,
+        SETTING_RATE.load(Ordering::Relaxed),
+        crate::dlssfg::generated_each(),
+    );
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *clock() = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
+
+/// Called when `settings` applies `frame_rate` (T1.5 / V27 Part 1).
+pub fn setting_rate(rate: u32) {
+    if SETTING_RATE.swap(rate, Ordering::Relaxed) == rate {
+        return;
+    }
+    let requested = REQUESTED_US.load(Ordering::Relaxed);
+    if requested == 0 {
+        return;
+    }
+    let interval = Duration::from_micros(requested);
+    let selected = selected_interval(interval);
+    if clock_interval() != selected {
+        tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
+        start_clock(selected);
+    }
+}
+
+fn v27_reselect() {
+    let requested = REQUESTED_US.load(Ordering::Relaxed);
+    if requested != 0 {
+        start_clock(selected_interval(Duration::from_micros(requested)));
+    }
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -68,18 +232,9 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    REQUESTED_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
     tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    start_clock(selected_interval(interval));
     S_OK
 }
 
@@ -146,6 +301,14 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    if kind == ORIGIN
+        && porto_fgpace::base_moved(
+            SETTING_RATE.load(Ordering::Relaxed),
+            crate::dlssfg::generated_each(),
+        )
+    {
+        v27_reselect();
+    }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
@@ -178,10 +341,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
@@ -240,4 +403,44 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_250us() {
+        assert_eq!(
+            sleep_spin_split(Duration::ZERO),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(100)),
+            (Duration::ZERO, Duration::from_micros(100))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(250)),
+            (Duration::ZERO, Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(251)),
+            (Duration::from_micros(1), Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split(SIXTIETH),
+            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
+        );
+
+        let t0 = Instant::now();
+        sleep_then_spin(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(5));
+
+        sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn hires_waitable_timer_handles_short_waits_cleanly() {
+        assert!(wait_hires_timer(Duration::from_millis(1)));
+    }
 }

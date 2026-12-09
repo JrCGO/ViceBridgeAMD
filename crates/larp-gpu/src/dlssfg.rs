@@ -945,7 +945,7 @@ impl Drop for NgxFeature {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Shown {
     Generated(usize),
     Kept,
@@ -1211,10 +1211,12 @@ impl Presenting {
         self.waiting.retain(|(_, shown)| match shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
+                porto_fgpace::dropped_catch_up(1);
                 false
             }
             Shown::Kept => {
                 LATE.fetch_add(1, Relaxed);
+                porto_fgpace::late();
                 true
             }
         });
@@ -1663,6 +1665,7 @@ fn queue_shown(
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         p.interval = (p.interval + step) / 2;
     }
+    if let Some(interval) = porto_fgpace::arrived(now) { p.interval = interval; } // porto: V22 (LARP_V22_FG_PACING, off)
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -1931,6 +1934,7 @@ fn queue_shown(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    porto_fgpace::made(each);
     if amd_path {
         let ui = crate::fsrfg::PresentUi {
             planes: pictures.over.clone(),
@@ -1948,6 +1952,15 @@ fn queue_shown(
         p.proxy_rect = Some(rect);
         drop(presenting);
         present_on(&chain);
+        porto_fgpace::presented(true);
+        return true;
+    }
+    let step = p.interval / (each + 1);
+    if let Some(first) = porto_fgpace::first_at(now, step) {
+        let shown = (0..each as usize).map(Shown::Generated).chain([Shown::Kept]);
+        p.waiting.extend(porto_fgpace::times(first, step, each).zip(shown));
+        drop(presenting);
+        WAITING.notify_one();
         return true;
     }
     // The first generated frame now; the others and the title's own at
@@ -2053,6 +2066,41 @@ fn present_on(swap_chain: &IDXGISwapChain3) {
     shown_pacing();
 }
 
+/// Pops the due entry from `waiting`, skipping superseded generated pictures
+/// that already fell behind `now` so a late pacer never queues stale generated frames.
+fn take_due(
+    waiting: &mut std::collections::VecDeque<(Instant, Shown)>,
+    now: Instant,
+) -> Option<(Shown, u64)> {
+    let mut skipped = 0;
+    while let Some(&(at, shown)) = waiting.front() {
+        if at > now {
+            break;
+        }
+        waiting.pop_front();
+        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
+            return Some((shown, skipped));
+        }
+        skipped += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn late_pacer_skips_only_superseded_generated_pictures() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut q = std::collections::VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    assert_eq!(take_due(&mut q, at(17)), Some((Shown::Generated(2), 1)));
+    assert_eq!(take_due(&mut q, at(25)), Some((Shown::Kept, 0)));
+    assert!(q.is_empty());
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2063,24 +2111,30 @@ fn pacer() {
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
+                let presenting = porto_fgpace::spin_to(presenting, at, || held(&PRESENTING)); // porto: V22, last 2 ms spun without the lock
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    WAITING.wait_timeout(presenting, porto_fgpace::sleep(at - now)).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     // [`SHOWING`] first; what waits may have been let go
                     // meanwhile.
                     drop(presenting);
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
+                    let now = Instant::now();
                     let chain = presenting.as_mut().and_then(|p| {
-                        let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
-                        let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
+                        let (shown, skipped) = take_due(&mut p.waiting, now)?;
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                            porto_fgpace::dropped_take_due(skipped);
+                        }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown, None)
+                        p.show(host, shown, None).map(|chain| (chain, shown == Shown::Kept))
                     });
                     drop(presenting);
-                    if let Some(chain) = chain {
+                    if let Some((chain, is_kept)) = chain {
                         present_on(&chain);
+                        porto_fgpace::presented(is_kept);
                     }
                     drop(showing);
                     held(&PRESENTING)

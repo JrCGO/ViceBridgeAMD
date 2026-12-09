@@ -196,7 +196,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
+    let mut place = || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -211,19 +211,13 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = place();
     if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
+        // Same arguments, retrying into the freshly freed low-4GiB cushion.
+        at = place();
+    }
+    if at.is_null() && constrained {
+        at = super::low_room::recover(highest, size, flags, &mut place);
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();

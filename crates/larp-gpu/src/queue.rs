@@ -1032,6 +1032,13 @@ extern "system" fn present(
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
         }
     }
+    {
+        // T1.6 / E21: steady-world tracker for LARP_OPT_ASYNC_WORLD_PSOS.
+        static PREV_DRAWN: AtomicU64 = AtomicU64::new(0);
+        let now_drawn = crate::draw::drawn();
+        let prev = PREV_DRAWN.swap(now_drawn, Ordering::Relaxed);
+        crate::pipeline::note_present(now_drawn.saturating_sub(prev));
+    }
     crate::capture::frame_drew(frame, crate::draw::drawn());
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {

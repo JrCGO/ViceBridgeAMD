@@ -180,6 +180,7 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
 /// The container's newest committed version, if any. Removes what a crash
 /// left: unfinished versions and older ones.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    flush_async_saves();
     let mut committed = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
@@ -227,6 +228,120 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Whether `LARP_V26_SAVE_WRITER=1` is enabled (opt-in async save writer).
+fn v26_save_writer_enabled() -> bool {
+    std::env::var_os("LARP_V26_SAVE_WRITER")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether `LARP_V26_PROBE=1` is enabled (opt-in submit timing probe).
+fn v26_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_V26_PROBE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if on {
+            tracing::info!(target: "larp_hle::xgamesave", "V26 save probe (LARP_V26_PROBE): on");
+        }
+        on
+    })
+}
+
+enum OwnedSource {
+    Data(Vec<u8>),
+    Kept(PathBuf),
+}
+
+struct SaveJob {
+    dir: PathBuf,
+    number: u64,
+    name: String,
+    display: String,
+    blobs: Vec<(String, OwnedSource)>,
+    old_dir: Option<PathBuf>,
+}
+
+enum SaveMsg {
+    Job(SaveJob),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static SAVE_WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<SaveMsg>> =
+    std::sync::OnceLock::new();
+
+fn save_writer() -> &'static std::sync::mpsc::Sender<SaveMsg> {
+    SAVE_WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SaveMsg>();
+        std::thread::Builder::new()
+            .name("larp-v26-save-writer".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SaveMsg::Job(job) => {
+                            let borrowed: Vec<(&str, Source<'_>)> = job
+                                .blobs
+                                .iter()
+                                .map(|(n, s)| {
+                                    let src = match s {
+                                        OwnedSource::Data(d) => Source::Data(d.as_slice()),
+                                        OwnedSource::Kept(p) => Source::Kept(p.clone()),
+                                    };
+                                    (n.as_str(), src)
+                                })
+                                .collect();
+                            if let Err(e) = commit(
+                                &job.dir,
+                                job.number,
+                                &job.name,
+                                &job.display,
+                                &borrowed,
+                            ) {
+                                tracing::warn!(
+                                    target: "larp_hle::xgamesave",
+                                    dir = %job.dir.display(),
+                                    error = %e,
+                                    "v26 async save commit failed"
+                                );
+                            } else if let Some(old) = job.old_dir {
+                                let _ = std::fs::remove_dir_all(&old);
+                            }
+                        }
+                        SaveMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn larp-v26-save-writer");
+        tracing::info!(
+            target: "larp_hle::xgamesave",
+            "Async save writer (LARP_V26_SAVE_WRITER): on"
+        );
+        tx
+    })
+}
+
+/// Waits for any queued async save jobs to finish before reading or starting another save.
+fn flush_async_saves() {
+    if let Some(tx) = SAVE_WRITER.get() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if tx.send(SaveMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
+}
+
+/// Waits at most `limit` for queued async saves (shutdown path).
+pub(crate) fn drain_async_saves(limit: std::time::Duration) {
+    if let Some(tx) = SAVE_WRITER.get() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if tx.send(SaveMsg::Flush(done_tx)).is_ok() {
+            let ok = done_rx.recv_timeout(limit).is_ok();
+            tracing::info!(target: "larp_hle::xgamesave", drained = ok, "v26 save writer drain at close");
+        }
+    }
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -263,6 +378,7 @@ fn commit(
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+    flush_async_saves();
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -405,6 +521,7 @@ impl Provider {
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
 fn remaining(root: &Path) -> u64 {
+    flush_async_saves();
     QUOTA
         .saturating_sub(used_bytes(root))
         .min(storage::disk_free(root))
@@ -437,6 +554,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let started = std::time::Instant::now();
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -485,12 +603,55 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.number + 1);
+        if v26_save_writer_enabled() {
+            let owned_blobs = blobs
+                .iter()
+                .map(|(n, s)| {
+                    let owned = match s {
+                        Source::Data(d) => OwnedSource::Data(d.to_vec()),
+                        Source::Kept(p) => OwnedSource::Kept(p.clone()),
+                    };
+                    ((*n).to_owned(), owned)
+                })
+                .collect();
+            let job = SaveJob {
+                dir: self.dir.clone(),
+                number,
+                name: self.name.clone(),
+                display: display.unwrap_or("").to_owned(),
+                blobs: owned_blobs,
+                old_dir: current.as_ref().map(|v| v.dir.clone()),
+            };
+            if save_writer().send(SaveMsg::Job(job)).is_ok() {
+                if v26_probe_enabled() {
+                    tracing::info!(
+                        target: "larp_hle::xgamesave",
+                        name = %self.name,
+                        bytes = written,
+                        us = started.elapsed().as_micros() as u64,
+                        async_writer = true,
+                        "v26 probe: submit"
+                    );
+                }
+                return S_OK;
+            }
+        }
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
+        }
+        if v26_probe_enabled() {
+            tracing::info!(
+                target: "larp_hle::xgamesave",
+                name = %self.name,
+                bytes = written,
+                us = started.elapsed().as_micros() as u64,
+                async_writer = false,
+                "v26 probe: submit"
+            );
         }
         S_OK
     }
@@ -977,3 +1138,31 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+#[test]
+fn v26_async_save_writer_preserves_order_and_read_after_write() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-v26-test-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot1");
+    for (num, payload) in [(1u64, b"first".as_slice()), (2u64, b"second".as_slice())] {
+        let old = (num > 1).then(|| dir.join(format!("v{}", num - 1)));
+        let job = SaveJob {
+            dir: dir.clone(),
+            number: num,
+            name: "slot1".into(),
+            display: "Slot 1".into(),
+            blobs: vec![("data".into(), OwnedSource::Data(payload.to_vec()))],
+            old_dir: old,
+        };
+        save_writer().send(SaveMsg::Job(job)).unwrap();
+    }
+    let v = current_named(&dir, "slot1").unwrap().expect("committed version");
+    assert_eq!(v.number, 2);
+    assert_eq!(std::fs::read(v.blob(0)).unwrap(), b"second");
+    drain_async_saves(std::time::Duration::from_millis(500));
+    let _ = std::fs::remove_dir_all(&root);
+}

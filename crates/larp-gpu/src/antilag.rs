@@ -165,7 +165,7 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
 }
 
-fn wanted() -> bool {
+pub(crate) fn wanted() -> bool {
     WANTED.load(Relaxed)
 }
 

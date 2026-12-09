@@ -18,6 +18,7 @@ pub mod files;
 pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
+pub mod low_room;
 pub mod media;
 pub mod net;
 pub mod placement;

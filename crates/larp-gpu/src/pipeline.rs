@@ -951,6 +951,11 @@ mod created;
 pub(crate) mod host;
 mod make;
 
+/// Once per present with the frame's draws (T1.6 / E21 steady-world tracker).
+pub(crate) fn note_present(frame_draws: u64) {
+    make::note_present(frame_draws);
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {

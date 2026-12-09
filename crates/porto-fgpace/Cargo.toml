@@ -1,0 +1,16 @@
+[package]
+name = "porto-fgpace"
+description = "Porto V22: frame generation pacing for larp's own presenting side (LARP_V22_FG_PACING)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+# The default-on switch parser (`parse_default_on_flag`, #63).
+porto-v16 = { path = "../porto-v16" }
+
+[lints]
+workspace = true

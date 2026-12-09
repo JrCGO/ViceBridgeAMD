@@ -121,6 +121,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // T1.4 (LARP_LOW_ROOM_MB, opt-in): reserve room under 4 GiB before D3D12
+    // device creation, alongside the existing low-4G virtual cushion.
+    larp_hle::modules::low_room::hold();
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -210,6 +213,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::seam::install(&hash, image.base(), image.info().size_of_image as usize);
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera & world map hooks, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

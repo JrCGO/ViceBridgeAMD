@@ -422,6 +422,28 @@ unsafe impl Send for Job {}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
+/// Opt-in `LARP_T34_DSTORAGE_BG=1` (OFF by default): isolates DirectStorage
+/// decompression workers from `GameThread` and GPU recording threads on
+/// 6C/12T CPUs (`THREAD_PRIORITY_BELOW_NORMAL` and at most 6 default workers).
+fn dstorage_bg_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_T34_DSTORAGE_BG").is_some_and(|v| {
+            let s = v.to_string_lossy();
+            let t = s.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("off") && !t.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+fn default_worker_count_for(logical: usize, bg_mode: bool) -> usize {
+    if bg_mode {
+        (logical / 2).clamp(2, 6)
+    } else {
+        logical
+    }
+}
+
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -446,7 +468,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let bg_mode = dstorage_bg_enabled();
+        let default_workers =
+            default_worker_count_for(std::thread::available_parallelism().map_or(4, |n| n.get()), bg_mode);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -457,11 +481,15 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, bg_mode))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        if bg_mode {
+            tracing::info!(workers = started, "dstorage: background worker tuning active (LARP_T34_DSTORAGE_BG=1)");
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -477,6 +505,7 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    porto_v16::zlib_cache::open(&dir); // porto: V16 (LARP_V16_ZLIB_CACHE=1, opt-in)
     store::open(dir);
 }
 
@@ -494,7 +523,15 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, bg_mode: bool) {
+    #[cfg(windows)]
+    if bg_mode {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: setting this background worker's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -978,6 +1015,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
+    // porto: V16 zlib decoded-result cache (LARP_V16_ZLIB_CACHE=1, opt-in).
+    let zlib_wanted = (bc == 0 && porto_v16::zlib_cache::enabled())
+        .then(|| {
+            porto_v16::zlib_cache::wanted(
+                options & MEMORY_SOURCE != 0,
+                file_id(request).map(store::FileId::parts),
+                request.offset,
+                request.source_size,
+                request.destination_size,
+                (options & (ZLIB | BCPACK)) as u32,
+            )
+        })
+        .flatten();
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -997,18 +1047,36 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
+    if let Some(stored) = zlib_wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
+        let bytes = stored.bytes();
+        let n = bytes.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
+    let mut zlib_kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
+            if let Some(wanted) = &zlib_wanted {
+                zlib_kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            }
             Ok(n)
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
+    if let (Some(wanted), Some(kept)) = (zlib_wanted, zlib_kept) {
         wanted.put(kept);
     }
     tracing::trace!(
@@ -1307,5 +1375,14 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn t34_dstorage_bg_default_off_and_caps_workers() {
+        assert!(!dstorage_bg_enabled());
+        assert_eq!(default_worker_count_for(12, false), 12);
+        assert_eq!(default_worker_count_for(12, true), 6);
+        assert_eq!(default_worker_count_for(16, true), 6);
+        assert_eq!(default_worker_count_for(2, true), 2);
     }
 }
